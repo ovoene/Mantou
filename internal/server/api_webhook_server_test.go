@@ -567,11 +567,11 @@ func TestReceiverTokenMaskRoundTrip(t *testing.T) {
 	}
 
 	// 真的换了令牌就要存新的。
-	renew := strings.Replace(back, maskedSecret, "新令牌", 1)
+	renew := strings.Replace(back, maskedSecret, "新令牌-0123456789abcdef", 1)
 	if w := performJSONRequest(router, http.MethodPut, "/webhook/receivers/"+id, renew); w.Code != http.StatusOK {
 		t.Fatalf("换令牌应成功，实际 %d：%s", w.Code, w.Body.String())
 	}
-	if got := manager.Get().WebhookReceivers[0].Token; got != "新令牌" {
+	if got := manager.Get().WebhookReceivers[0].Token; got != "新令牌-0123456789abcdef" {
 		t.Fatalf("新令牌应存下，实际 %q", got)
 	}
 }

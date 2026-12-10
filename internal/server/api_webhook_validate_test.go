@@ -393,3 +393,17 @@ func TestCheckTargets(t *testing.T) {
 		t.Fatal("含已删除目标应拒绝")
 	}
 }
+
+// 审计 N-04：令牌最短 16 个字符。
+func TestValidateReceiverTokenMinLength(t *testing.T) {
+	cfg := &config.Config{}
+	short := config.WebhookReceiver{Name: "r", Path: "hook", AuthType: "token", Token: "short", SourceType: "auto"}
+	if err := validateReceiver(cfg, short); err == nil || !strings.Contains(err.Error(), "至少") {
+		t.Fatalf("短令牌应被拒，实际 %v", err)
+	}
+	long := short
+	long.Token = "0123456789abcdef"
+	if err := validateReceiver(cfg, long); err != nil {
+		t.Fatalf("16 位令牌应通过，实际 %v", err)
+	}
+}

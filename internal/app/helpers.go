@@ -85,7 +85,7 @@ func runHTTPAction(action config.CronAction, timeoutSec int, blockPrivate bool) 
 		if ctx.Err() == context.DeadlineExceeded {
 			return "", fmt.Errorf("HTTP 请求超时已终止")
 		}
-		return "", err
+		return "", netguard.RedactURLError(err)
 	}
 	defer resp.Body.Close()
 	// 读一小段响应体，而不是直接丢弃：机器人类接口（钉钉、企业微信及大量国产 API）

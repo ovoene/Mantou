@@ -653,7 +653,53 @@ func (f *levelFilter) Enabled(ctx context.Context, level slog.Level) bool {
 }
 
 func (f *levelFilter) Handle(ctx context.Context, r slog.Record) error {
-	return f.inner.Handle(ctx, r.Clone())
+	return f.inner.Handle(ctx, clipRecord(r))
+}
+
+// clipRecord 按环形缓冲那一侧同样的长度上限裁剪一条记录，供控制台与磁盘输出用（审计 S-02）。
+//
+// 早先只有内存环会裁剪，磁盘那一路原样写：免鉴权的跨站拒绝日志会把请求头整段写进去，
+// 一个 240 KB 的 Origin 头一条就是 240 KB，二十来个请求就能让 5 MB 的日志轮转清零，
+// 把登录爆破之类的审计痕迹一并冲掉。口径与 ringHandler 一致：单值 2 KiB、单条合计 8 KiB。
+func clipRecord(r slog.Record) slog.Record {
+	msg, budget := clipLogText(r.Message, maxLogEntryBytes)
+	out := slog.NewRecord(r.Time, r.Level, msg, r.PC)
+	r.Attrs(func(a slog.Attr) bool {
+		a, budget = clipAttr(a, budget)
+		out.AddAttrs(a)
+		return true
+	})
+	return out
+}
+
+// clipAttr 裁剪单个属性；分组递归处理，非字符串的标量（数字、布尔、时间）原样保留。
+func clipAttr(a slog.Attr, budget int) (slog.Attr, int) {
+	v := a.Value.Resolve()
+	switch v.Kind() {
+	case slog.KindString:
+		s, left := clipLogText(v.String(), budget)
+		return slog.String(a.Key, s), left
+	case slog.KindGroup:
+		attrs := v.Group()
+		clipped := make([]slog.Attr, len(attrs))
+		for i, x := range attrs {
+			clipped[i], budget = clipAttr(x, budget)
+		}
+		return slog.Attr{Key: a.Key, Value: slog.GroupValue(clipped...)}, budget
+	case slog.KindAny:
+		// error 与任意值都按其文本形式计量；短的原样保留，免得改变 JSON 里的值类型。
+		s := v.String()
+		if err, ok := v.Any().(error); ok {
+			s = err.Error()
+		}
+		if len(s) <= maxLogValueBytes && len(s) <= budget {
+			return a, budget - len(s)
+		}
+		s, left := clipLogText(s, budget)
+		return slog.String(a.Key, s), left
+	default:
+		return slog.Attr{Key: a.Key, Value: v}, budget
+	}
 }
 
 func (f *levelFilter) WithAttrs(attrs []slog.Attr) slog.Handler {

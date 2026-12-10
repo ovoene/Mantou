@@ -679,7 +679,14 @@ func defaultRestart() RestartPolicy {
 	}
 }
 
-// defaultAppearance 返回默认外观（浅色、柔和毛玻璃卡片）。
+// DefaultAppearance 返回默认外观的一份副本，供本包以外的地方取默认值
+// （例如删除背景图后把背景还原成默认），免得各处各抄一份、改默认时漏改。
+func DefaultAppearance() Appearance { return defaultAppearance() }
+
+// defaultAppearance 返回默认外观：浅色、配色预设「云雾灰」（cloud）。
+//
+// 背景是几层四角柔光色团叠在一层近中性的浅灰渐变上；卡片不透明度 0.86、圆角 18，
+// 与前端 APPEARANCE_PRESETS 里 cloud 那一套、以及 PRESET_CARD 完全相同。
 //
 // 这里是「网站默认外观」的出处：全新安装时写进配置文件，前端登录后取到的就是它。
 // 前端 web/src/stores/appearanceTypes.ts 里有一份同样的值，供**还没拿到这份**的时候顶着用
@@ -696,17 +703,21 @@ func defaultAppearance() Appearance {
 			Danger:  "#ef4444",
 		},
 		Background: AppearanceBackground{
-			Type:           "gradient",
-			Value:          "linear-gradient(135deg,#e6efff 0%,#f3f0ff 100%)",
+			Type: "gradient",
+			Value: "radial-gradient(circle at 8% 12%,#dfe6f3 0,transparent 42%)," +
+				"radial-gradient(circle at 92% 10%,#e8e4f3 0,transparent 40%)," +
+				"radial-gradient(circle at 80% 92%,#e2ecee 0,transparent 44%)," +
+				"radial-gradient(circle at 20% 95%,#eceef2 0,transparent 36%)," +
+				"linear-gradient(135deg,#f4f6f9 0%,#eef0f4 55%,#f3f2f6 100%)",
 			Blur:           0,
-			OverlayOpacity: 0.15,
+			OverlayOpacity: 0,
 			Fit:            "cover",
 			Position:       "center",
 		},
 		Card: AppearanceCard{
-			Opacity: 0.72,
+			Opacity: 0.86,
 			Blur:    14,
-			Radius:  14,
+			Radius:  18,
 			Shadow:  "md",
 		},
 		Font: AppearanceFont{

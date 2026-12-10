@@ -240,7 +240,9 @@ type updateSettingsReq struct {
 		LoginLockMinutes   *int `json:"loginLockMinutes"`
 	} `json:"auth"`
 	Security *struct {
-		BlockPrivateNetwork bool         `json:"blockPrivateNetwork"`
+		// 指针：只提交防火墙时不带这个字段，按值接收会把「没带」读成 false，
+		// 悄悄关掉内网防护（与 SessionIdleMinutes 用指针同一个理由）。
+		BlockPrivateNetwork *bool        `json:"blockPrivateNetwork"`
 		Firewall            *firewallReq `json:"firewall"`
 	} `json:"security"`
 	Restart *restartReq `json:"restart"`
@@ -666,7 +668,9 @@ func (s *Server) handleUpdateSettings(c *gin.Context) {
 			}
 		}
 		if req.Security != nil {
-			cfg.Settings.Security.BlockPrivateNetwork = req.Security.BlockPrivateNetwork
+			if req.Security.BlockPrivateNetwork != nil {
+				cfg.Settings.Security.BlockPrivateNetwork = *req.Security.BlockPrivateNetwork
+			}
 			if req.Security.Firewall != nil {
 				cfg.Settings.Security.Firewall = firewallPolicy
 			}
@@ -684,6 +688,11 @@ func (s *Server) handleUpdateSettings(c *gin.Context) {
 
 	// 保存后的实际生效值（各字段已在 Update 内部规范化过，不能直接用 req 里的原始输入）。
 	after := s.deps.Config.Snapshot()
+
+	// 关掉面板入站防护是在撤一道网络边界（审计 S-08）：单独记一条带操作者与来源的 Warn。
+	if before.Settings.Security.Firewall.Enabled && !after.Settings.Security.Firewall.Enabled {
+		s.deps.Log.Warn("面板入站防护已被关闭", "operator", operator(c), "ip", c.ClientIP())
+	}
 
 	// 日志设置实时应用，全部无需重启。
 	if req.Log != nil {

@@ -8,8 +8,6 @@ import (
 	"net"
 	"net/http"
 	"net/url"
-	"path/filepath"
-	"runtime"
 	"strings"
 	"time"
 
@@ -17,6 +15,7 @@ import (
 
 	"mantou/internal/auth"
 	"mantou/internal/config"
+	"mantou/internal/fsx"
 	"mantou/internal/ipx"
 	"mantou/internal/modules/cron"
 	"mantou/internal/modules/ddns"
@@ -297,6 +296,11 @@ func normalizeWebService(ws *config.WebService) {
 		if ch.TLSMinVersion == "" {
 			ch.TLSMinVersion = "1.2"
 		}
+		// 域名按 DNS 口径存成小写、去掉末尾的点（审计 L-05）：Host 匹配、证书占用判定、
+		// 重复域名检查都以小写为准，存成混写会让这几处各说各话。
+		for j, d := range ch.Domains {
+			ch.Domains[j] = strings.TrimSuffix(strings.ToLower(strings.TrimSpace(d)), ".")
+		}
 		// 启用 TLS 即强制开启 HTTPS 跳转（面板把该开关锁成开启状态，此处兜住直接调 API 的情况）。
 		if ch.TLS {
 			ch.RedirectHTTPS = true
@@ -570,125 +574,12 @@ func validateNoDisabledCertOnlyCoverage(cfg *config.Config, ws config.WebService
 }
 
 // validateStaticRoot 校验静态站点根目录，防止通过静态服务暴露系统敏感目录
-// （尤其是 data/ 下的 config.json 与证书私钥，以及系统根目录）。
+// （尤其是数据目录下的 config.json、master.key 与证书私钥，以及系统根目录）。
 //
-// dataDir 是本进程实际使用的数据目录。必须按它比一次而不是只比 "/data"：
-// 后者只在容器镜像里成立，原生部署的数据目录可以在任何地方（--data ./data、
-// D:\mantou\data），那道闸于是等于只在容器里生效。
+// 规则本身在 fsx.CheckStaticRoot：保存、导入与运行期三处共用同一份口径（审计 S-01）。
+// dataDir 是本进程实际使用的数据目录——原生部署的数据目录可以在任何地方，不能只比 "/data"。
 func validateStaticRoot(root, dataDir string) error {
-	if strings.TrimSpace(root) == "" {
-		return fmt.Errorf("静态站点根目录不能为空")
-	}
-	clean := filepath.Clean(root)
-	// 比较前统一成正斜杠：Windows 上 filepath.Clean("/") 得到的是 `\`，
-	// 直接和 "/" 比等于这几条在 Windows 上一条都不生效。
-	slash := filepath.ToSlash(clean)
-	switch slash {
-	case "/", ".", "..":
-		return fmt.Errorf("静态站点根目录不能是系统根目录")
-	}
-	// 盘符根同样是系统根：C:\ 与 C:（Clean 后成 "C:."，即"C 盘的当前目录"）都算。
-	//
-	// 去掉盘符后先统一成正斜杠再比，别把 filepath.Separator 写进 case 列表：
-	// 那个常量在 Linux 上就等于 "/"，与后面那个字面量是同一个值，编译期直接报
-	// duplicate case——本机（Windows，分隔符是 \）编得过，交叉编 linux/amd64 才炸。
-	if vol := filepath.VolumeName(clean); vol != "" {
-		switch filepath.ToSlash(strings.TrimPrefix(clean, vol)) {
-		case "", ".", "/":
-			return fmt.Errorf("静态站点根目录不能是系统根目录")
-		}
-	}
-	// 系统目录排在数据目录之前：数据目录那道闸拦的是"泄露本程序自己的秘密"，
-	// 这一条拦的是"把整台机器交出去"，后者更严重，也更应该先说给用户听。
-	if hit := sensitiveSystemRoot(clean); hit != "" {
-		return fmt.Errorf("静态站点根目录不能是系统目录 %s 或它下面的路径（那里是系统凭据与内核/设备结点，不是网站内容）", hit)
-	}
-	const dataDirErr = "静态站点根目录不能是数据目录、也不能包含数据目录（那里有配置与证书私钥）"
-	// 容器镜像里数据目录固定挂在 /data，这一条对任何平台都先拦一道。
-	if slash == "/data" || strings.HasPrefix(slash, "/data/") {
-		return fmt.Errorf("%s", dataDirErr)
-	}
-	if dataDir != "" {
-		// 两个方向都拦：根目录落在数据目录里面（直接暴露），
-		// 以及数据目录落在根目录里面（把整个项目目录当站点根，data/ 成了它的子路径）。
-		if pathContains(dataDir, clean) || pathContains(clean, dataDir) {
-			return fmt.Errorf("%s", dataDirErr)
-		}
-	}
-	return nil
-}
-
-// sensitiveSystemRoots 这些目录连同它们下面的一切都不可能是网站内容，一律拒收。
-//
-// 与数据目录那道闸的分工：那边拦的是"泄露本程序自己的秘密"（配置与证书私钥），
-// 这边拦的是"把整台机器交出去"。面板通常以 root 运行（要改防火墙、管服务），
-// 所以这些目录对静态处理器是真的读得动，逐个的理由：
-//
-//	/etc     /etc/shadow 是密码哈希，/etc/ssh/ssh_host_*_key 是主机私钥，
-//	         还有一堆服务的凭据文件——都是普通文件，会被原样发出去
-//	/root    root 的家目录（.ssh/id_*、.bash_history 里常有明文密码）
-//	/proc    内核给出的进程状态。/proc/self/environ 是本进程的全部环境变量
-//	/sys     内核与硬件参数
-//	/dev     设备结点。/dev/sda 这类块设备的"文件大小"就是整块盘的容量，
-//	         而 http.ServeContent 的长度正是靠 seek 到末尾问出来的（见 webservice
-//	         的 staticFiles）——等于把一份裸盘镜像挂上去给人下载
-//	/boot    内核与引导配置
-//	/windows Windows 的系统目录（System32\config\SAM 是本机账户数据库）
-//
-// 只列到这一层为止：/var、/usr、/home、/srv、/opt 下面全是正经的站点根
-// （/var/www、/usr/share/nginx/html、用户家目录里的站点），拦它们等于拦掉正常用法。
-//
-// 这道闸管的是"把敏感目录填进配置里"，**不管**文件系统层面的逃逸——站点根里放一条
-// 指向 /etc 的符号链接是另一回事，由静态处理器那边的 os.Root 兜着（见
-// webservice/handler.go 的 staticFiles.open），这里看不到也不该重复一遍。
-var sensitiveSystemRoots = []string{"/etc", "/root", "/proc", "/sys", "/dev", "/boot", "/windows"}
-
-// sensitiveSystemRoot 返回 clean（已 filepath.Clean 过的路径）落在哪个系统敏感目录下，
-// 不在任何一个下面时返回空串。
-//
-// 只判绝对路径：相对路径的 "etc" 指的是当前工作目录下的 etc，与 /etc 无关，
-// 而工作目录在哪由启动方式决定，这里没有可靠依据。写成 "/srv/../etc" 也绕不过去，
-// filepath.Clean 已经把它折成了 "/etc"。
-//
-// 大小写与 pathContains 同一口径：只有 Windows 折叠。这样 C:\Windows 与 /windows
-// 归到同一条规则上，而 Linux 上的 /ETC 确实是另一个目录、不该被这条挡住。
-func sensitiveSystemRoot(clean string) string {
-	p := clean
-	// 只剥盘符（"C:"）。UNC 路径的 VolumeName 是 \\主机\共享名，剥掉它会把
-	// \\server\www\etc 误判成 /etc——那是远端共享下一个普通子目录。不剥则归一化成
-	// //server/www/etc，开头是 "//"，下面的规则一条也匹配不上，正是想要的结果。
-	if vol := filepath.VolumeName(p); len(vol) == 2 && vol[1] == ':' {
-		p = p[len(vol):]
-	}
-	p = filepath.ToSlash(p)
-	if !strings.HasPrefix(p, "/") {
-		return ""
-	}
-	if runtime.GOOS == "windows" {
-		p = strings.ToLower(p)
-	}
-	for _, root := range sensitiveSystemRoots {
-		if p == root || strings.HasPrefix(p, root+"/") {
-			return root
-		}
-	}
-	return ""
-}
-
-// pathContains 判断 target 是不是 base 本身或它下面的东西。两边都取绝对路径再比，
-// Windows 上按不区分大小写处理。
-func pathContains(base, target string) bool {
-	abs := func(p string) string {
-		if a, err := filepath.Abs(p); err == nil {
-			return a
-		}
-		return filepath.Clean(p)
-	}
-	b, t := abs(base), abs(target)
-	if runtime.GOOS == "windows" {
-		b, t = strings.ToLower(b), strings.ToLower(t)
-	}
-	return b == t || strings.HasPrefix(t, b+string(filepath.Separator))
+	return fsx.CheckStaticRoot(root, dataDir)
 }
 
 // normalizeWebFamily 将 Web 服务地址族归一化为聚合键（与 webservice 模块 Reload 的聚合口径一致）：
@@ -1009,7 +900,7 @@ func wolResource(stats *runstats.Store) resource[config.WOLDevice] {
 			}
 			return out
 		},
-		afterDelete: func(id string) { stats.Forget(id) },
+		afterDelete: func(id string) { stats.ForgetWake(id) },
 		// 条数上限：每台启用定时唤醒的设备各占一条常驻协程（原因见 config.MaxWOLDevices）。
 		maxCount: config.MaxWOLDevices,
 		// MAC 规整与「按触发方式清理无关字段」都放在 normalize，故新建与保存两条路径共用
@@ -1127,12 +1018,16 @@ func validateCertDelete(cfg *config.Config, cert config.Certificate) error {
 // 与 cert 模块的 SNI 解析（Store.Resolve）保持一致：精确匹配，或一级通配匹配
 // （前端域名 a.example.com 命中证书通配 *.example.com）。
 func certCoversDomain(domain string, certDomains []string) bool {
-	domain = strings.TrimSpace(domain)
+	// 大小写与末尾的点都按 DNS 口径归一（审计 L-05）：证书库建索引时是小写的（cert/store.go 的 nameKey），
+	// 运行期 SNI 匹配也不分大小写；这里若区分，App.Example.com 的站点会被判成"没在用这张证书"，
+	// 于是证书能被禁用或删除，重启后站点的 TLS 才坏掉。
+	norm := func(v string) string { return strings.TrimSuffix(strings.ToLower(strings.TrimSpace(v)), ".") }
+	domain = norm(domain)
 	if domain == "" {
 		return false
 	}
 	for _, cd := range certDomains {
-		cd = strings.TrimSpace(cd)
+		cd = norm(cd)
 		if cd == "" {
 			continue
 		}
@@ -1568,10 +1463,29 @@ func registerCRUD[T any](s *Server, g *gin.RouterGroup, name string, r resource[
 			return
 		}
 		r.setID(&item, newID)
+		// 锁外那两道是快速失败；真正算数的是写锁里这一遍（审计 R-02）：两个并发新增
+		// 都通过了锁外的条数/端口检查，进锁之后后到的那个必须看到先到的那条。
+		var vErr error
 		if err := s.deps.Config.Update(func(cfg *config.Config) {
+			if r.maxCount > 0 {
+				if n := len(r.get(cfg)); n >= r.maxCount {
+					vErr = fmt.Errorf("数量已达上限 %d 条（当前 %d 条），请先删除不再使用的条目", r.maxCount, n)
+					return
+				}
+			}
+			if r.validate != nil {
+				if err := r.validate(cfg, item); err != nil {
+					vErr = err
+					return
+				}
+			}
 			r.set(cfg, append(r.get(cfg), item))
 		}); err != nil {
 			respondError(c, http.StatusInternalServerError, "保存失败")
+			return
+		}
+		if vErr != nil {
+			respondError(c, http.StatusBadRequest, vErr.Error())
 			return
 		}
 		s.afterChange()
@@ -1586,11 +1500,11 @@ func registerCRUD[T any](s *Server, g *gin.RouterGroup, name string, r resource[
 		// 可选钩子：创建后执行首次同步等副作用。失败不回滚创建，仅以 warning 提示前端。
 		if r.afterCreate != nil {
 			if warn, herr := r.afterCreate(newID); herr != nil || warn != "" {
-				respondOK(c, gin.H{"item": item, "warning": warn})
+				respondOK(c, gin.H{"item": maskedItem(r, item), "warning": warn})
 				return
 			}
 		}
-		respondOK(c, item)
+		respondOK(c, maskedItem(r, item))
 	})
 
 	g.PUT(base+"/:id", func(c *gin.Context) {
@@ -1607,27 +1521,38 @@ func registerCRUD[T any](s *Server, g *gin.RouterGroup, name string, r resource[
 		// 或者一份已超限的配置怎么改都存不回去。请求体里通常也带着 id，但那是客户端给的，
 		// 本就不该作为判断依据。
 		r.setID(&item, id)
-		if r.normalize != nil {
-			r.normalize(&item)
-		}
-		if r.validate != nil {
-			if err := r.validate(s.deps.Config.Snapshot(), item); err != nil {
-				respondError(c, http.StatusBadRequest, err.Error())
-				return
-			}
-		}
+		// 占位符还原（normalize）与校验都放进写锁（审计 R-02）：
+		// 锁外做的话，还原用的是一份可能已过期的快照——另一个请求刚换了密钥，
+		// 这里却把旧密钥还原回去写盘；校验也一样，两个并发保存各自通过、合起来却冲突。
+		// normalize 里读的 Snapshot() 是原子指针加载、不取锁，在写锁里调用不会死锁，
+		// 且此刻它就是写锁保护下的最新配置。
 		var old T
 		found := false
+		var vErr error
 		if err := s.deps.Config.Update(func(cfg *config.Config) {
 			list := r.get(cfg)
+			idx := -1
 			for i := range list {
 				if r.id(&list[i]) == id {
-					old = list[i]
-					list[i] = item
-					found = true
+					idx = i
 					break
 				}
 			}
+			if idx < 0 {
+				return
+			}
+			found = true
+			if r.normalize != nil {
+				r.normalize(&item)
+			}
+			if r.validate != nil {
+				if err := r.validate(cfg, item); err != nil {
+					vErr = err
+					return
+				}
+			}
+			old = list[idx]
+			list[idx] = item
 			r.set(cfg, list)
 		}); err != nil {
 			respondError(c, http.StatusInternalServerError, "保存失败")
@@ -1635,6 +1560,10 @@ func registerCRUD[T any](s *Server, g *gin.RouterGroup, name string, r resource[
 		}
 		if !found {
 			respondError(c, http.StatusNotFound, "资源不存在")
+			return
+		}
+		if vErr != nil {
+			respondError(c, http.StatusBadRequest, vErr.Error())
 			return
 		}
 		s.afterChange()
@@ -1648,7 +1577,8 @@ func registerCRUD[T any](s *Server, g *gin.RouterGroup, name string, r resource[
 				s.deps.Log.Info("保存资源", "module", name, "id", id)
 			}
 		}
-		respondOK(c, item)
+		// 审计 S-04：normalize 已把占位符还原成真实密钥，原样回显就是明文出了后端。
+		respondOK(c, maskedItem(r, item))
 	})
 
 	// 列表里那个启用开关走这条轻量端点，而不是整行 PUT——与证书、Web 服务的开关同一个思路
@@ -1743,7 +1673,19 @@ func registerCRUD[T any](s *Server, g *gin.RouterGroup, name string, r resource[
 		}
 		found := false
 		var delName string
+		var vErr error
 		if err := s.deps.Config.Update(func(cfg *config.Config) {
+			// 锁外那遍是快速失败；这里在写锁里再判一次"还有人在用吗"（审计 R-02）：
+			// 锁外判完到进锁之间，另一个请求可能刚把这张证书绑到了某个服务上。
+			// 不通过就什么都不改直接返回——Update 的脏检查会跳过写盘。
+			if r.validateDelete != nil {
+				if item, ok := findByID(r, cfg, id); ok {
+					if err := r.validateDelete(cfg, item); err != nil {
+						vErr = err
+						return
+					}
+				}
+			}
 			list := r.get(cfg)
 			out := make([]T, 0, len(list))
 			for i := range list {
@@ -1759,6 +1701,10 @@ func registerCRUD[T any](s *Server, g *gin.RouterGroup, name string, r resource[
 			r.set(cfg, out)
 		}); err != nil {
 			respondError(c, http.StatusInternalServerError, "删除失败")
+			return
+		}
+		if vErr != nil {
+			respondError(c, http.StatusBadRequest, vErr.Error())
 			return
 		}
 		if !found {
@@ -1779,6 +1725,18 @@ func registerCRUD[T any](s *Server, g *gin.RouterGroup, name string, r resource[
 		}
 		respondOK(c, gin.H{"ok": true})
 	})
+}
+
+// maskedItem 按列表接口的同一口径对单条资源脱敏后再回给前端（审计 S-04）。
+// 没有 list 钩子的资源（不含密钥）原样返回。
+func maskedItem[T any](r resource[T], item T) T {
+	if r.list == nil {
+		return item
+	}
+	if out := r.list([]T{item}); len(out) == 1 {
+		return out[0]
+	}
+	return item
 }
 
 // findByID 在配置快照里按 ID 找条目。返回的是结构体副本，只读用。

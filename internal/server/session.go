@@ -12,7 +12,9 @@ import (
 // sessionGrace 是"关闭/信标"软注销的宽限期：在宽限内若同一会话有新的鉴权请求到达
 // （典型为刷新页面复用同一 Cookie），会话会被救活；宽限到期仍无活动则真正删除。
 // 借宽限期即可区分"刷新页面"（保活）与"关闭最后一个标签"（到期失效）。
-const sessionGrace = 5 * time.Second
+// 15 秒而不是 5 秒（审计 L-01）：前端现在每次最后一个标签卸载都会发信标（刷新也发），
+// 慢网络上一次刷新到第一个鉴权请求可能超过 5 秒，宽限太短会把刷新误判成关闭。
+const sessionGrace = 15 * time.Second
 
 // sessionSweepInterval 是后台清扫周期：定期移除已过绝对过期时间的会话记录，
 // 避免长期运行后「登录过、到期后再没访问过」的记录在内存映射中持续堆积。
@@ -44,7 +46,8 @@ const (
 type sessionEntry struct {
 	username        string
 	expiresAt       time.Time // 绝对过期时间（与 JWT 有效期一致）
-	lastSeenAt      time.Time // 最后一次收到本会话鉴权请求的时刻（闲置超时的起点）
+	lastSeenAt      time.Time // 最后一次收到本会话鉴权请求的时刻（含后台轮询；表满淘汰时按它排序）
+	lastActiveAt    time.Time // 最后一次收到非静默请求（用户操作）的时刻：闲置超时的起点（审计 N-07）
 	pendingDeleteAt time.Time // 非零表示已进入"待删除"宽限
 }
 
@@ -124,9 +127,10 @@ func (r *sessionRegistry) add(token, username string, ttl time.Duration) {
 	// 于是登录返回了一个从一开始就无效的令牌。
 	r.trimToCap(now)
 	r.entries[sessionKey(token)] = &sessionEntry{
-		username:   username,
-		expiresAt:  now.Add(ttl),
-		lastSeenAt: now,
+		username:     username,
+		expiresAt:    now.Add(ttl),
+		lastSeenAt:   now,
+		lastActiveAt: now,
 	}
 	if n := len(r.entries); n > r.peak {
 		r.peak = n
@@ -187,12 +191,13 @@ func (r *sessionRegistry) trimToCap(now time.Time) {
 // idle 是闲置超时时长，取自配置 Auth.SessionIdleMinutes，由调用方按当次请求的配置
 // 快照传入——不缓存在 registry 里，是为了让设置页改完立刻生效，无需重启面板。
 // 与 expiresAt 的分工：expiresAt 从登录起算、永不延长，管的是「会话最长能活多久」；
-// idle 从 lastSeenAt 起算、每次请求归零，管的是「多久联系不上就认定人已不在」。
-// 后者是给「关闭最后一个窗口即注销」兜底的：信标发不出去时（崩溃/强杀/断电）由它收尾。
+// idle 从 lastActiveAt 起算、每次**用户发起的**请求归零，管的是「多久没人操作就认定人已不在」。
+// 后者也给「关闭最后一个窗口即注销」兜底：信标发不出去时（崩溃/强杀/断电）由它收尾。
 //
-// 注意 lastSeenAt 对静默请求同样刷新（不看 revive）：面板页面开着时本就有后台轮询，
-// 它证明浏览器还活着，正是闲置超时要判断的那件事。这不会削弱关窗口注销——那条路
-// 靠的是信标置下的 pendingDeleteAt，静默请求不会清除它。
+// 两个时间戳分开记（审计 N-07）：lastSeenAt 对静默请求同样刷新，只说明"浏览器还开着"；
+// 闲置超时看的是 lastActiveAt，只有非静默请求（revive=true）才推后它。早先闲置超时
+// 也看 lastSeenAt，结果只要标签页开着，后台轮询就让会话永远不会闲置过期——
+// "离开电脑忘了关页面"正是这个设置要兜住的场景。
 func (r *sessionRegistry) valid(token, username string, revive bool, idle time.Duration) (string, bool) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -205,7 +210,7 @@ func (r *sessionRegistry) valid(token, username string, revive bool, idle time.D
 		delete(r.entries, sessionKey(token))
 		return "", false
 	}
-	if idle > 0 && now.Sub(e.lastSeenAt) > idle {
+	if idle > 0 && now.Sub(e.lastActiveAt) > idle {
 		delete(r.entries, sessionKey(token))
 		return "", false
 	}
@@ -220,6 +225,9 @@ func (r *sessionRegistry) valid(token, username string, revive bool, idle time.D
 		return "", false
 	}
 	e.lastSeenAt = now
+	if revive {
+		e.lastActiveAt = now
+	}
 	if revive && !e.pendingDeleteAt.IsZero() {
 		e.pendingDeleteAt = time.Time{} // 刷新复用 → 救活
 	}
@@ -250,6 +258,28 @@ func (r *sessionRegistry) expiresIn(token string) (time.Duration, bool) {
 		return 0, false
 	}
 	return d, true
+}
+
+// live 只读地判断令牌是不是本表里一条仍可使用的会话：存在、未过绝对期限、
+// 未过待删除宽限。闲置超时这里不看（阈值在配置里，表手里没有）：宁可多认一条，
+// 它的用途是反代去掉面板 Cookie（见 auth.StripPanelCookies），多认只是多删一条。
+//
+// 不刷新任何时间戳：反代的请求不是面板操作，不该替会话保活。
+func (r *sessionRegistry) live(token string) bool {
+	if token == "" {
+		return false
+	}
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	e, ok := r.entries[sessionKey(token)]
+	if !ok {
+		return false
+	}
+	now := time.Now()
+	if now.After(e.expiresAt) {
+		return false
+	}
+	return e.pendingDeleteAt.IsZero() || !now.After(e.pendingDeleteAt)
 }
 
 // remove 立即删除会话（显式退出按钮或用户名变更时调用）。

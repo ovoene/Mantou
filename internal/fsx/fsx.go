@@ -83,6 +83,12 @@ func TightenTree(root string) error {
 	if _, err := os.Stat(root); errors.Is(err, os.ErrNotExist) {
 		return nil
 	}
+	// root 本身是指向目录的符号链接时（--data /path/to/link），WalkDir 对它用的是 Lstat，
+	// 看到的是"一个链接"而不是目录，于是第一步就返回、整棵树一层都没收紧，也不报错
+	// （审计 S-05）。先解析成真实路径再走；树内部的链接照旧不跟随。
+	if real, err := filepath.EvalSymlinks(root); err == nil {
+		root = real
+	}
 	var errs []error
 	walkErr := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {

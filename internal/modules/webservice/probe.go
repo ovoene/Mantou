@@ -419,7 +419,10 @@ func (m *Module) probeRedirect(target string) (ok bool, status int, errMsg strin
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), probeTimeout)
 	defer cancel()
-	conn, err := (&net.Dialer{}).DialContext(ctx, "tcp", host)
+	// 与反代、HTTP 探测共用同一道拨号闸（审计 S-03）：拦链路本地（云元数据端点）
+	// 与面板自己的管理端口。裸 Dialer 的话，这条探测加上 child-status 回显的错误文案，
+	// 就是一个能扫内网端口存活的探针。
+	conn, err := (&net.Dialer{Control: m.dialGuard}).DialContext(ctx, "tcp", host)
 	if err != nil {
 		return false, 0, err.Error()
 	}

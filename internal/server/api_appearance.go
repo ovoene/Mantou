@@ -53,6 +53,12 @@ func sanitizeAppearance(a *config.Appearance) {
 		a.ThemeMode = "auto"
 	}
 
+	// 背景图只收站内上传（/uploads/...）或 https 外链（审计 S-07）：导入一份第三方外观备份
+	// 不该能把 javascript:、data:、http: 或夹着控制字符的值写进配置。不合格就清空，
+	// 界面上表现为"没设背景图"，比渲染一个来路不明的值安全。
+	if a.Background.Type == "image" && !safeBackgroundRef(a.Background.Value) {
+		a.Background.Value = ""
+	}
 	a.Background.Blur = clampInt(a.Background.Blur, 0, 40)
 	a.Background.OverlayOpacity = clampFloat(a.Background.OverlayOpacity, 0, 1)
 
@@ -67,6 +73,26 @@ func sanitizeAppearance(a *config.Appearance) {
 	if a.Font.Weight != 0 {
 		a.Font.Weight = clampInt(a.Font.Weight, 300, 700)
 	}
+}
+
+// safeBackgroundRef 判断背景图引用是否可用：/uploads/ 下的站内路径或 https 外链，且不含控制字符与引号、反斜杠。
+func safeBackgroundRef(v string) bool {
+	v = strings.TrimSpace(v)
+	if v == "" {
+		return true
+	}
+	if strings.ContainsAny(v, `"'\<>`) {
+		return false
+	}
+	for _, r := range v {
+		if r < 0x20 || r == 0x7f {
+			return false
+		}
+	}
+	if strings.HasPrefix(v, "/uploads/") {
+		return !strings.Contains(v, "..")
+	}
+	return len(v) > len("https://") && strings.EqualFold(v[:len("https://")], "https://")
 }
 
 func clampInt(v, lo, hi int) int {

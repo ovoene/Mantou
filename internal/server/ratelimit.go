@@ -1,6 +1,7 @@
 package server
 
 import (
+	"net"
 	"sync"
 	"time"
 
@@ -294,4 +295,135 @@ func (l *loginLimiter) update(maxFails int, window, lockFor time.Duration) {
 	l.window = window
 	l.lockFor = lockFor
 	l.disabled = maxFails <= 0
+}
+
+// minPasswordLen 新设管理员密码的最短长度（审计 N-02：原先只要求 6 位）。
+// 只约束"新设"——已有的短密码照常能登录，提示用户下次修改时满足即可。
+const minPasswordLen = 8
+
+// 账户级全局限速（审计 N-02）。
+//
+// loginLimiter 的两个键都含来源 IP，于是"从很多地址各试几次"完全不受约束——
+// IPv6 下一台主机就能轮换出海量地址。这里补一个**不分来源**的闸，但刻意只减速、不锁死：
+// 全局 accountFailWindow 内失败满 accountFailThreshold 次后，整个面板每 accountSpacing
+// 只受理一次登录尝试，其余立即 429。猜测速率被钉在每分钟 30 次以内，
+// 而真正的管理员最多是"等两秒再点一次"，不会像账户锁定那样被一个匿名来源锁在门外。
+//
+// 不按用户名分桶：只对"真实用户名"计数的话，429 与否本身就成了用户名是否存在的旁路。
+// 这条闸也不受 LoginMaxFails=0（关闭按 IP 锁定）影响，作为关不掉的兜底。
+const (
+	accountFailWindow    = 15 * time.Minute
+	accountFailThreshold = 20
+	accountSpacing       = 2 * time.Second
+)
+
+type accountThrottle struct {
+	mu     sync.Mutex
+	window time.Time // 本计数窗口的起点
+	fails  int
+	next   time.Time // 限速生效时，下一次允许尝试的时刻
+}
+
+// allow 判断此刻能否受理一次登录尝试；不能时返回建议的重试秒数。
+func (a *accountThrottle) allow(now time.Time) (bool, int) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if now.Sub(a.window) > accountFailWindow {
+		a.window, a.fails = now, 0
+	}
+	if a.fails < accountFailThreshold {
+		return true, 0
+	}
+	if now.Before(a.next) {
+		secs := int(a.next.Sub(now)/time.Second) + 1
+		return false, secs
+	}
+	a.next = now.Add(accountSpacing)
+	return true, 0
+}
+
+// fail 记一次失败。
+func (a *accountThrottle) fail(now time.Time) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if now.Sub(a.window) > accountFailWindow {
+		a.window, a.fails = now, 0
+	}
+	a.fails++
+}
+
+// reset 成功登录后清零。
+func (a *accountThrottle) reset() {
+	a.mu.Lock()
+	a.fails = 0
+	a.next = time.Time{}
+	a.mu.Unlock()
+}
+
+// limitIP 把来源地址归成限流用的分桶：IPv4 原样，IPv6 取 /64（审计 N-02）。
+// 一个 IPv6 用户通常拿到的就是一整个 /64，按单个地址计数等于给了他 2^64 次机会。
+func limitIP(ip string) string {
+	parsed := net.ParseIP(ip)
+	if parsed == nil || parsed.To4() != nil {
+		return ip
+	}
+	return parsed.Mask(net.CIDRMask(64, 128)).String() + "/64"
+}
+
+const (
+	// knownGoodTTL 一次成功登录让这个来源在多久内免受全局限速。
+	knownGoodTTL = 30 * 24 * time.Hour
+	// knownGoodMaxEntries 记录条数上限。每一条都对应一次真实的成功登录，面板只有一个账号，
+	// 正常用法是"几台设备 × 几个网络"的量级；满了淘汰最久没登录的那条。
+	knownGoodMaxEntries = 256
+)
+
+// knownGoodSources 近期成功登录过的来源（键与登录限流同口径：IPv4 整址、IPv6 按 /64）。
+//
+// 它要解决的是全局限速（accountThrottle）的副作用：那道闸不分来源，失败满 20 次后每 2 秒
+// 只放一次尝试——分布式撞库因此被压住，可外面的人只要持续刷请求，就能把这些名额几乎全部
+// 抢走，管理员自己的登录也一直拿到 429。全局闸的目标是"没见过的来源"，对一个前不久刚用
+// 正确密码登录过的来源，它要防的那件事并不成立。
+//
+// 这类来源只跳过全局闸，**不**跳过按来源的限流（loginLimiter）：同一个地址连错照样被锁。
+// 失败也照常计入全局计数，因为那个计数说的是"整个面板正在被撞"。
+// 只存内存：重启即清空，最坏情况是退回原来的行为。
+type knownGoodSources struct {
+	mu   sync.Mutex
+	seen map[string]time.Time // 来源键 → 最近一次成功登录的时刻
+}
+
+// trusted 该来源近期是否成功登录过。
+func (k *knownGoodSources) trusted(key string, now time.Time) bool {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	at, ok := k.seen[key]
+	if !ok {
+		return false
+	}
+	if now.Sub(at) > knownGoodTTL {
+		delete(k.seen, key)
+		return false
+	}
+	return true
+}
+
+// remember 记下一次成功登录。
+func (k *knownGoodSources) remember(key string, now time.Time) {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	if k.seen == nil {
+		k.seen = make(map[string]time.Time)
+	}
+	if _, ok := k.seen[key]; !ok && len(k.seen) >= knownGoodMaxEntries {
+		var victim string
+		var oldest time.Time
+		for key, at := range k.seen {
+			if victim == "" || at.Before(oldest) {
+				victim, oldest = key, at
+			}
+		}
+		delete(k.seen, victim)
+	}
+	k.seen[key] = now
 }

@@ -16,6 +16,9 @@ func TestIsPrivateOrReservedBlocks(t *testing.T) {
 		{"172.16.0.1", "私有 B"},
 		{"192.168.1.1", "私有 C"},
 		{"0.0.0.0", "未指定"},
+		{"0.1.2.3", "本网络 0.0.0.0/8（Linux 上等同本机，审计 S-06）"},
+		{"64:ff9b:1::a00:1", "本地 NAT64 前缀（RFC 8215）"},
+		{"::ffff:0:a00:1", "IPv4-translated（RFC 2765）"},
 		{"169.254.1.1", "链路本地"},
 		{"224.0.0.1", "多播"},
 		{"100.64.0.1", "运营商级 NAT"},
@@ -122,5 +125,13 @@ func TestHTTPClientReusesTransport(t *testing.T) {
 	}
 	if plainTransport().Proxy == nil {
 		t.Errorf("普通路径应尊重环境变量代理")
+	}
+}
+
+// 审计 N-05：内网防护关着的普通客户端也要拦链路本地（云元数据端点）。
+func TestPlainClientBlocksLinkLocal(t *testing.T) {
+	_, err := HTTPClient(false, 2*time.Second).Get("http://169.254.169.254/latest/meta-data/")
+	if err == nil || !errors.Is(err, ErrLinkLocalBlocked) {
+		t.Fatalf("应被链路本地闸拦下，实际 %v", err)
 	}
 }

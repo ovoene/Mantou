@@ -99,6 +99,9 @@ type Module struct {
 	// 而 Reload 极罕见——读路径不该为此付一次加锁。
 	routes atomic.Pointer[routeTable]
 
+	// authFails 令牌校验失败的来源计数与临时封禁（审计 N-04，见 authban.go）。零值可用。
+	authFails authBan
+
 	hist  *history
 	tests *testRunStore
 	// sources 被拒收 / 被丢弃的入站原文留存（见 source.go）。只在内存里。

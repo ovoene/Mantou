@@ -54,7 +54,8 @@ func postInitSetup(t *testing.T, h http.Handler, username, password string) *htt
 	if err != nil {
 		t.Fatal(err)
 	}
-	req := httptest.NewRequest(http.MethodPost, "/api/init/setup", strings.NewReader(string(body)))
+	// 用局域网 IP 访问：初始化只接受 IP / 局域网主机名形式的 Host（见 setupHostAllowed）。
+	req := httptest.NewRequest(http.MethodPost, "http://192.168.1.5:25666/api/init/setup", strings.NewReader(string(body)))
 	req.Header.Set("Content-Type", "application/json")
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
@@ -126,5 +127,54 @@ func TestInitSetupSucceedsOnFreshInstall(t *testing.T) {
 	}
 	if !auth.VerifyPassword(after.PasswordHash, testLoginPass) {
 		t.Fatal("初始化后应当能用刚设的密码验证通过")
+	}
+}
+
+// 防 DNS 重绑定：未初始化时，只有 IP / 局域网主机名形式的 Host 能完成初始化。
+func TestSetupHostAllowed(t *testing.T) {
+	cfg := config.Default()
+	allowed := []string{
+		"192.168.1.5", "192.168.1.5:25666", "[fe80::1%25eth0]:25666", "[2001:db8::1]:8080",
+		"1.2.3.4:8080", "localhost:25666", "nas", "NAS:25666", "nas.local", "router.lan.",
+		"box.home.arpa", "svc.internal", "x.localhost",
+	}
+	for _, h := range allowed {
+		if !setupHostAllowed(h, cfg) {
+			t.Errorf("%q 应被允许", h)
+		}
+	}
+	blocked := []string{"", "evil.example.com", "evil.example.com:25666", "home.ddns.net",
+		"local.evil.com", "lan.attacker.io"}
+	for _, h := range blocked {
+		if setupHostAllowed(h, cfg) {
+			t.Errorf("%q 应被拒绝", h)
+		}
+	}
+	cfg.Panel.HTTPS.Enabled = true
+	cfg.Panel.HTTPS.Domain = "Panel.Example.com"
+	if !setupHostAllowed("panel.example.com:443", cfg) {
+		t.Error("已配置的面板 HTTPS 域名应被允许")
+	}
+}
+
+// 端到端：经公网域名提交初始化被拒，且不改动任何配置；改用 IP 即可完成。
+func TestInitSetupRejectsDomainHost(t *testing.T) {
+	manager, h := initSetupEnv(t, nil)
+	body := `{"username":"admin","password":"correct-horse"}`
+	req := httptest.NewRequest(http.MethodPost, "http://rebind.attacker.example/api/init/setup", strings.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Origin", "http://rebind.attacker.example")
+	req.Header.Set("Sec-Fetch-Site", "same-origin")
+	req.RemoteAddr = "192.168.1.20:50000"
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("经域名的初始化应 403，实际 %d：%s", rec.Code, rec.Body.String())
+	}
+	if a := manager.Snapshot().Auth; a.Initialized || a.Username != "" {
+		t.Fatalf("被拒的请求不应改动账户：%+v", a)
+	}
+	if rec := postInitSetup(t, h, "admin", "correct-horse"); rec.Code != http.StatusOK {
+		t.Fatalf("改用 IP 访问应能完成初始化，实际 %d：%s", rec.Code, rec.Body.String())
 	}
 }

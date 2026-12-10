@@ -4,6 +4,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -39,9 +40,9 @@ import (
 // __Host- 前缀顺带是一道硬化：浏览器强制该前缀的 Cookie 必须带 Secure、来自安全来源、
 // Path=/ 且不带 Domain（本代码本来就满足后两条），等于从协议层面禁止它在明文连接上出现。
 const (
-	sessionCookie       = "mantou_sess"           // 非 TLS 连接（写 + 读）
-	sessionCookieSecure = "__Host-mantou_session" // TLS 连接（写 + 读）
-	sessionCookieLegacy = "mantou_session"        // 修复前的旧名字（只读，永不写入）
+	sessionCookie       = auth.PanelCookie       // 非 TLS 连接（写 + 读）
+	sessionCookieSecure = auth.PanelCookieSecure // TLS 连接（写 + 读）
+	sessionCookieLegacy = auth.PanelCookieLegacy // 修复前的旧名字（只读，永不写入）
 )
 
 // ctxSessionToken 是 authRequired 校验通过后，把「本次请求真正用的那条令牌」
@@ -185,25 +186,71 @@ func (s *Server) csrfGuard() gin.HandlerFunc {
 // rejectCrossSite 拒掉一个来源可疑的状态变更请求。
 // 以 WARN 记录：这既可能是真的 CSRF 尝试，也可能是某个脚本升级后开始被拦，
 // 两种情况都需要在日志里看得见，否则表现为"面板某个操作莫名 403"。
+//
+// 这条路在鉴权之前、匿名可达（审计 S-02），所以两件事都要做：
+//   - 字段先裁短：path / origin / fetchSite 全是请求方给的，单个头最多能有 256 KiB；
+//   - 限频：每分钟最多记 crossSiteLogBurst 条，其余只计数，窗口翻篇时补一条汇总。
+//     拒绝本身照常进行，限的只是日志。
 func (s *Server) rejectCrossSite(c *gin.Context) {
-	s.deps.Log.Warn("已拒绝跨站状态变更请求",
-		"method", c.Request.Method,
-		"path", c.Request.URL.Path,
-		"origin", c.GetHeader("Origin"),
-		"fetchSite", c.GetHeader("Sec-Fetch-Site"),
-		"ip", c.ClientIP(),
-	)
+	if suppressed, ok := s.crossSiteLog.allow(time.Now()); ok {
+		if suppressed > 0 {
+			s.deps.Log.Warn("跨站状态变更请求拒绝日志已限频，上一分钟内另有若干条未逐条记录",
+				"suppressed", suppressed)
+		}
+		s.deps.Log.Warn("已拒绝跨站状态变更请求",
+			"method", c.Request.Method,
+			"path", clip(c.Request.URL.Path, 256),
+			"origin", clip(c.GetHeader("Origin"), 256),
+			"fetchSite", clip(c.GetHeader("Sec-Fetch-Site"), 32),
+			"ip", c.ClientIP(),
+		)
+	}
 	respondError(c, http.StatusForbidden, "请求来源不被允许")
 	c.Abort()
 }
 
-// sameOrigin 判断 origin 是否与请求 Host 同源（比较 host，含端口）。
+// crossSiteLogBurst 每分钟最多逐条记录多少次跨站拒绝。
+const crossSiteLogBurst = 20
+
+// logThrottle 一个按分钟翻篇的简单日志限频器：窗口内前 burst 次放行，其余计数。
+type logThrottle struct {
+	mu         sync.Mutex
+	window     time.Time
+	n          int
+	suppressed int
+}
+
+// allow 返回本次是否该记录；若是新窗口的第一条，同时返回上一窗口被压下的条数。
+func (t *logThrottle) allow(now time.Time) (prevSuppressed int, ok bool) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if now.Sub(t.window) >= time.Minute {
+		prevSuppressed = t.suppressed
+		t.window, t.n, t.suppressed = now, 0, 0
+	}
+	if t.n < crossSiteLogBurst {
+		t.n++
+		return prevSuppressed, true
+	}
+	t.suppressed++
+	return 0, false
+}
+
+// sameOrigin 判断 origin 是否与请求同源：主机（含端口）不分大小写地相等，
+// 且面板走 TLS 时来源也必须是 https（审计 S-07）——http://同一主机 是另一个源，
+// 明文页面上被注入的脚本不该拿到 https 面板的写权限。
 func sameOrigin(r *http.Request, origin string) bool {
 	u, err := url.Parse(origin)
 	if err != nil || u.Host == "" {
 		return false
 	}
-	return u.Host == r.Host
+	if !strings.EqualFold(u.Host, r.Host) {
+		return false
+	}
+	if r.TLS != nil && !strings.EqualFold(u.Scheme, "https") {
+		return false
+	}
+	return true
 }
 
 // hasSessionCookie 判断请求是否带着会话 Cookie（三个名字任一，见 extractToken）。

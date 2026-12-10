@@ -380,8 +380,26 @@ func TestSendDingTalkTruncates(t *testing.T) {
 	if !strings.HasSuffix(content, "…（已截断）") {
 		t.Fatalf("超长消息应被截断，尾部为 %q", content[len(content)-20:])
 	}
-	if len(content) != dingMaxBytes+len("…（已截断）") {
-		t.Fatalf("截断长度不符：%d", len(content))
+	// 截断标记也算在平台上限里（审计 L-02）：整段正好卡在上限，一字节都不能多。
+	if len(content) != dingMaxBytes {
+		t.Fatalf("截断长度不符：%d（上限 %d）", len(content), dingMaxBytes)
+	}
+}
+
+// 审计 L-02：钉钉在正文后补 @手机号，补完的整段仍不能超出上限。
+func TestSendDingTalkTruncatesWithMentions(t *testing.T) {
+	srv, c := newServer(t, nil)
+	m, _, _ := newModule(t, config.NotifyTarget{
+		ID: "d1", Name: "钉钉群", Type: "dingtalk", Enabled: true, URL: srv.URL,
+		AtMobiles: []string{"13800000000", "13900000000"},
+	})
+	sendOnce(t, m, Request{TargetIDs: []string{"d1"}, Message: strings.Repeat("a", dingMaxBytes+50), Format: "text"})
+	content, _ := c.payload(t)["text"].(map[string]any)["content"].(string)
+	if len(content) > dingMaxBytes {
+		t.Fatalf("补上 @ 之后 %d 字节，超出上限 %d", len(content), dingMaxBytes)
+	}
+	if !strings.HasSuffix(content, " @13800000000 @13900000000") {
+		t.Fatalf("@ 段应完整保留在末尾：%q", content[len(content)-40:])
 	}
 }
 
@@ -446,7 +464,7 @@ func TestSendWeComTruncates(t *testing.T) {
 			})
 
 			content, _ := c.payload(t)[tc.field].(map[string]any)["content"].(string)
-			if len(content) != tc.limit+len("…（已截断）") {
+			if len(content) != tc.limit {
 				t.Fatalf("截断长度不符：%d（上限 %d）", len(content), tc.limit)
 			}
 		})

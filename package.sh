@@ -36,7 +36,7 @@ cd "$(dirname "$0")"
 # 默认版本号：发布时由 release.sh 第 8 步同步成刚发布的那一版，所以打包时直接回车
 # 就是"和最近一次发布同一个版本号"。手动改这一行也可以。
 # 这一行的写法要保持 DEFAULT_VERSION="Ver x.y.z"，release.sh 按这个格式查找与替换。
-DEFAULT_VERSION="Ver 1.0.11"
+DEFAULT_VERSION="Ver 1.0.12"
 
 APP="mantou"
 BIN_DIR="bin"
@@ -147,13 +147,28 @@ ARCHIVE_VER="Ver_${CORE_VERSION}"
 # ---------- 3. 构建环境（模块代理 / 工具链 / 编译时间） ----------
 # 模块代理：默认用国内镜像；你自己设过 GOPROXY / GOSUMDB 的话以你的为准。
 # 依赖的完整性仍由 go.sum 校验（-mod=readonly），镜像给错内容只会让构建失败。
+# 校验数据库默认开（审计 R-04）：用官方在国内可直连的镜像 sum.golang.google.cn，
+# 新增或升级依赖、go.sum 里还没有记录时，仍能与全球公开日志核对一次，而不是盲信代理。
 export GOPROXY="${GOPROXY:-https://goproxy.cn,direct}"
-export GOSUMDB="${GOSUMDB:-off}"
+export GOSUMDB="${GOSUMDB:-sum.golang.google.cn}"
 # 强制用本机安装的 Go：不让 go 按 go.mod 自动下载、切换到别的工具链版本，
 # 于是"打包用的是哪个 Go"只取决于本机装的那一个——下面的汇总里会把它打印出来。
 # 本机 Go 需满足 go.mod 的下限（go 1.26.0）；建议用该版本线的最新补丁版。
 export GOTOOLCHAIN="${GOTOOLCHAIN:-local}"
 GO_VER="$(go env GOVERSION)"
+# 工具链补丁版下限：取 go.mod 的 toolchain 指令（与 Dockerfile、CI 同一个来源）。
+# 上面强制用本机 Go，所以本机 Go 过旧时必须在这里拦下——否则会悄悄用一个缺安全补丁的
+# 标准库编出更新包（例如 go1.27.4 之前受 GO-2026-6859 影响：net/http 可被远程打崩）。
+GO_MIN="$(sed -n 's/^toolchain[[:space:]]\{1,\}\(go[0-9][0-9.]*\).*/\1/p' go.mod | head -n1)"
+if [ -n "$GO_MIN" ]; then
+  # 两个版本按版本号排序，较小的那个不是 GO_MIN 就说明本机 Go 低于下限。
+  if [ "$(printf '%s\n%s\n' "${GO_MIN#go}" "${GO_VER#go}" | sort -V | head -n1)" != "${GO_MIN#go}" ]; then
+    err "本机 Go 是 ${GO_VER}，低于 go.mod 要求的 ${GO_MIN}（缺安全补丁，拒绝用它打包）。"
+    err "请先升级本机 Go：https://go.dev/dl/ 下载 ${GO_MIN} 安装包；"
+    err "或临时改用官方校验过的工具链：GOTOOLCHAIN=${GO_MIN} GOSUMDB=sum.golang.org bash package.sh"
+    exit 1
+  fi
+fi
 BUILD_TIME="$(date '+%Y-%m-%d %H:%M:%S')"
 EXE="$(go env GOEXE)" # Windows 上是 .exe，签名工具是在本机运行的，要带上它
 

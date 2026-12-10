@@ -273,3 +273,71 @@ func TestTightenTreeMissingRoot(t *testing.T) {
 		t.Fatalf("根目录不存在时不该报错: %v", err)
 	}
 }
+
+// 审计 S-05：数据目录本身是符号链接时，也要收紧链接指向的那棵树。
+func TestTightenTreeFollowsSymlinkedRoot(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows 走 ACL，不看 POSIX 权限位")
+	}
+	base := t.TempDir()
+	real := filepath.Join(base, "real")
+	sub := filepath.Join(real, "certs")
+	if err := os.MkdirAll(sub, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(real, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(base, "link")
+	if err := os.Symlink(real, link); err != nil {
+		t.Skip("无法创建符号链接：", err)
+	}
+	if err := TightenTree(link); err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range []string{real, sub} {
+		st, err := os.Stat(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if st.Mode().Perm() != DirMode {
+			t.Errorf("%s 权限是 %o，期望 %o", p, st.Mode().Perm(), DirMode)
+		}
+	}
+}
+
+// 审计 S-01：静态根目录的统一校验——数据目录两个方向的包含、系统目录、符号链接。
+func TestCheckStaticRoot(t *testing.T) {
+	data := t.TempDir()
+	site := t.TempDir()
+	if err := CheckStaticRoot(site, data); err != nil {
+		t.Fatalf("正常站点目录不应被拒：%v", err)
+	}
+	for _, bad := range []string{"", "/", data, filepath.Join(data, "certs"), filepath.Dir(data), "/etc", "/var/lib/mysql", "/run/secrets"} {
+		if err := CheckStaticRoot(bad, data); err == nil {
+			t.Errorf("%q 应被拒绝", bad)
+		}
+	}
+	link := filepath.Join(site, "to-data")
+	if err := os.Symlink(data, link); err == nil {
+		if err := CheckStaticRoot(link, data); err == nil {
+			t.Error("指向数据目录的符号链接应被拒绝")
+		}
+	}
+}
+
+// 站点根是敏感目录的**上级**也要拦（/var 包着 /var/log、/var/backups、/var/lib）；
+// /home、/usr、C:\Users 这类目录本身不能当根，但它们下面具体的网站目录照常可用。
+func TestCheckStaticRootRejectsAncestorsOfSensitiveDirs(t *testing.T) {
+	data := t.TempDir()
+	for _, bad := range []string{"/var", "/var/", "/home", "/usr", "/Users"} {
+		if err := CheckStaticRoot(bad, data); err == nil {
+			t.Errorf("%q 应被拒绝", bad)
+		}
+	}
+	for _, ok := range []string{"/var/www", "/var/www/html", "/home/alice/www", "/usr/share/nginx/html", "/srv/site"} {
+		if err := CheckStaticRoot(ok, data); err != nil {
+			t.Errorf("%q 是正常的网站目录，不应被拒：%v", ok, err)
+		}
+	}
+}

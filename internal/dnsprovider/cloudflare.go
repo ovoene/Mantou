@@ -10,6 +10,8 @@ import (
 	"net/url"
 	"sync"
 	"time"
+
+	"mantou/internal/netguard"
 )
 
 // cloudflareProvider 通过 Cloudflare API v4 管理解析记录。
@@ -186,7 +188,7 @@ func (p *cloudflareProvider) do(ctx context.Context, client *http.Client, token,
 
 	resp, err := client.Do(req)
 	if err != nil {
-		return err
+		return netguard.RedactURLError(err)
 	}
 	defer resp.Body.Close()
 	data, _ := io.ReadAll(io.LimitReader(resp.Body, 256*1024))

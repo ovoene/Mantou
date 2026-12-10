@@ -37,6 +37,26 @@ func Truncate(s string, maxBytes int, suffix string) string {
 	return s[:cut] + suffix
 }
 
+// FitBytes 把 s 收进 maxBytes 字节以内，**连同 suffix 在内**（审计 L-02）。
+//
+// 与 Truncate 的区别：Truncate 的上限只管正文，截断后再拼上 suffix，结果最多是
+// maxBytes+len(suffix)。往有硬上限的第三方接口（企业微信 2048 字节、钉钉 20000 字节）
+// 投递时，多出来的那十几个字节就是一次 40058 拒收——恰好发生在最需要送达的长告警上。
+// 原文本来就放得下时原样返回，不加 suffix。
+func FitBytes(s string, maxBytes int, suffix string) string {
+	if maxBytes <= 0 {
+		return ""
+	}
+	if len(s) <= maxBytes {
+		return s
+	}
+	budget := maxBytes - len(suffix)
+	if budget <= 0 {
+		return Truncate(suffix, maxBytes, "")
+	}
+	return Truncate(s, budget, suffix)
+}
+
 // StripInvisible 删掉 s 里的全部不可见字符：Unicode 空白，以及「格式字符」
 // （Cf 类，含零宽空格 U+200B、BOM U+FEFF、双向标记 U+200E/200F、单词连接符 U+2060、
 // 软连字符 U+00AD 等）。可见字符一律原样保留。

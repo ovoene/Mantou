@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -162,6 +163,16 @@ func (r *RotatingFile) Write(p []byte) (int, error) {
 			return 0, err
 		}
 	}
+	// 上一次 Reset / rotate 重开文件失败时 r.file 是 nil（审计 L-03）：先试着重开一次，
+	// 还不行就把这条丢掉并返回错误——日志写不进去不该让整个面板进程空指针崩溃。
+	if r.file == nil {
+		if err := r.openExisting(); err != nil || r.file == nil {
+			if err == nil {
+				err = os.ErrClosed
+			}
+			return 0, err
+		}
+	}
 	n, err := r.file.Write(p)
 	r.size += int64(n)
 	r.count += int64(bytes.Count(p[:n], []byte{'\n'}))
@@ -197,11 +208,8 @@ func (r *RotatingFile) Reset() error {
 		r.file = nil
 	}
 	// 删除当前文件及其全部历史备份（时间戳后缀，形如 mantou.log.20060102-...）。
-	pattern := r.path + ".*"
-	if matches, err := filepath.Glob(pattern); err == nil {
-		for _, m := range matches {
-			_ = os.Remove(m)
-		}
+	for _, m := range r.backups() {
+		_ = os.Remove(m)
 	}
 	_ = os.Remove(r.path)
 	return r.openExisting()
@@ -211,6 +219,7 @@ func (r *RotatingFile) Reset() error {
 func (r *RotatingFile) rotate() error {
 	if r.file != nil {
 		_ = r.file.Close()
+		r.file = nil // 下面任一步重开失败都不能留着一个已关闭的句柄
 	}
 	ts := fmt.Sprintf("%s.%s", r.path, time.Now().Format("20060102-150405.000000000"))
 	if err := os.Rename(r.path, ts); err != nil {
@@ -220,6 +229,7 @@ func (r *RotatingFile) rotate() error {
 	r.pruneBackups()
 	f, err := os.OpenFile(r.path, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
 	if err != nil {
+		r.file = nil // 明确置空：Write 那头据此重试重开，而不是对一个已关闭的句柄写
 		return err
 	}
 	r.file = f
@@ -228,13 +238,33 @@ func (r *RotatingFile) rotate() error {
 	return nil
 }
 
+// backups 列出当前日志文件的全部历史备份（"<文件名>.<后缀>"），按名字排序。
+//
+// 刻意不用 filepath.Glob(r.path + ".*")（审计 L-03）：数据目录路径里只要有 `[`、`*`、`?`
+// 这类通配元字符，Glob 就会把它当模式解析——要么返回 ErrBadPattern（被忽略），要么匹配到
+// 别处——结果是历史备份永远删不掉，日志体积突破上限。改为读目录、按前缀比对。
+func (r *RotatingFile) backups() []string {
+	dir, base := filepath.Dir(r.path), filepath.Base(r.path)
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return nil
+	}
+	var out []string
+	for _, e := range entries {
+		if e.IsDir() {
+			continue
+		}
+		if name := e.Name(); strings.HasPrefix(name, base+".") {
+			out = append(out, filepath.Join(dir, name))
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
 // pruneBackups 删除超出保留数量的最旧历史文件；maxBackups=0 时清除全部历史（体积优先）。
 func (r *RotatingFile) pruneBackups() {
-	pattern := r.path + ".*"
-	matches, err := filepath.Glob(pattern)
-	if err != nil {
-		return
-	}
+	matches := r.backups()
 	if len(matches) <= r.maxBackups {
 		return
 	}

@@ -276,6 +276,13 @@ func (s *Server) handleImportConfig(c *gin.Context) {
 		respondError(c, http.StatusBadRequest, "导入范围会留下无效的证书引用: "+err.Error())
 		return
 	}
+	// 导入不走资源接口的保存校验，静态站点根目录在这里补一遍（审计 S-01）。
+	// 不合格的子项禁用而不是整份拒收：一份备份里通常只有个别站点的路径换了机器就不成立，
+	// 为它把其余配置一并挡在门外不划算；禁用后在界面上看得见、改好路径即可重新启用。
+	disabledStatic := disableUnsafeStaticRoots(target, s.deps.DataDir)
+	for _, d := range disabledStatic {
+		s.deps.Log.Warn("导入的静态站点根目录不安全，已禁用该子项", "site", d)
+	}
 
 	if err := validateBackupResources(target, certs, uploads); err != nil {
 		respondError(c, http.StatusBadRequest, "备份资源无效: "+err.Error())
@@ -396,7 +403,11 @@ func (s *Server) handleImportConfig(c *gin.Context) {
 			"usernameChanged", nameChanged)
 	}
 
-	respondOK(c, gin.H{"ok": true, "restartRequired": restartRequired, "modules": scope.keys(), "credentialsChanged": credsChanged})
+	resp := gin.H{"ok": true, "restartRequired": restartRequired, "modules": scope.keys(), "credentialsChanged": credsChanged}
+	if len(disabledStatic) > 0 {
+		resp["warning"] = "以下静态站点的根目录指向系统目录或数据目录，已禁用：" + strings.Join(disabledStatic, "、")
+	}
+	respondOK(c, resp)
 	if restartRequired {
 		s.requestPanelRestart("导入配置已改变面板监听或 HTTPS，正在优雅重启面板")
 	}
@@ -554,9 +565,56 @@ func validateBackupResources(cfg *config.Config, certs []CertBackup, uploads []F
 		if len(file.Data) > maxBackupItemSize || total+len(file.Data) > maxBackupTotal {
 			return fmt.Errorf("uploads 文件大小超过限制: %s", file.Path)
 		}
+		// 与正常上传同一道闸（审计 N-01）：uploads 里只应该有面板自己存下的背景图。
+		// 不校验的话，一份手工构造的备份就能把 x.html / x.svg 原样落进 uploads，
+		// 再经 /uploads/* 以 text/html 发回浏览器——那是面板同源的脚本执行。
+		if !isAllowedUpload(file.Path, file.Data) {
+			return fmt.Errorf("uploads 只允许 jpg/png/webp/gif 图片: %s", file.Path)
+		}
 		total += len(file.Data)
 	}
 	return nil
+}
+
+// disableUnsafeStaticRoots 禁用 cfg 里根目录不安全的静态站点子项，返回它们的"服务名/子项"描述。
+func disableUnsafeStaticRoots(cfg *config.Config, dataDir string) []string {
+	var out []string
+	for i := range cfg.WebServices {
+		ws := &cfg.WebServices[i]
+		for j := range ws.Children {
+			ch := &ws.Children[j]
+			if ch.Type != "static" || !ch.Enabled {
+				continue
+			}
+			if err := fsx.CheckStaticRoot(ch.Static.Root, dataDir); err != nil {
+				ch.Enabled = false
+				out = append(out, ws.Name+"/"+ch.ID)
+			}
+		}
+	}
+	return out
+}
+
+// uploadContentTypes 是 uploads 目录里允许存在、并允许经 /uploads/* 发出的文件类型。
+// 键是小写扩展名；与 allowedImageTypes（上传入口）同一份白名单，多出的 .jpeg 只为兼容手放的文件。
+var uploadContentTypes = map[string]string{
+	".jpg":  "image/jpeg",
+	".jpeg": "image/jpeg",
+	".png":  "image/png",
+	".webp": "image/webp",
+	".gif":  "image/gif",
+}
+
+// isAllowedUpload 判断一个 uploads 文件的扩展名与内容是否都是受支持的图片。
+func isAllowedUpload(name string, data []byte) bool {
+	if _, ok := uploadContentTypes[strings.ToLower(filepath.Ext(name))]; !ok {
+		return false
+	}
+	head := data
+	if len(head) > imageHeadBytes {
+		head = head[:imageHeadBytes]
+	}
+	return isRealImage(head)
 }
 
 type restoreTransaction struct {
@@ -1013,7 +1071,7 @@ func fetchManifest(ctx context.Context, manifestURL string, blockPrivate bool) (
 	client := netguard.HTTPClient(blockPrivate, 10*time.Second)
 	res, err := client.Do(req)
 	if err != nil {
-		return "", "", "", err
+		return "", "", "", netguard.RedactURLError(err)
 	}
 	defer res.Body.Close()
 	if res.StatusCode < 200 || res.StatusCode >= 300 {
@@ -1080,7 +1138,8 @@ func githubLatestRelease(ctx context.Context, repo string) (ver, releaseURL stri
 	}
 	req.Header.Set("Accept", "application/vnd.github+json")
 	req.Header.Set("User-Agent", "mantou") // GitHub API 要求 UA，否则 403
-	client := &http.Client{Timeout: 10 * time.Second}
+	// 走 netguard 的客户端（审计 S-06）：跳转次数上限、跨主机摘头与链路本地拦截都在那里。
+	client := netguard.HTTPClient(false, 10*time.Second)
 	res, err := client.Do(req)
 	if err != nil {
 		return "", "", false, time.Time{}, err
@@ -1123,7 +1182,8 @@ func githubLatestTag(ctx context.Context, repo string) (ver, releaseURL string, 
 	}
 	req.Header.Set("Accept", "application/vnd.github+json")
 	req.Header.Set("User-Agent", "mantou")
-	client := &http.Client{Timeout: 10 * time.Second}
+	// 走 netguard 的客户端（审计 S-06）：跳转次数上限、跨主机摘头与链路本地拦截都在那里。
+	client := netguard.HTTPClient(false, 10*time.Second)
 	res, err := client.Do(req)
 	if err != nil {
 		return "", "", false, time.Time{}, err
@@ -1141,9 +1201,10 @@ func githubLatestTag(ctx context.Context, repo string) (ver, releaseURL string, 
 	if err != nil {
 		return "", "", false, time.Time{}, err
 	}
+	// tags 接口的条目只有 name / zipball_url / tarball_url / commit，没有 html_url（审计 L-06），
+	// 页面地址按 GitHub 的固定格式自己拼；标签名做路径转义，防止名字里的特殊字符拼坏地址。
 	var tags []struct {
-		Name    string `json:"name"`
-		HTMLURL string `json:"html_url"`
+		Name string `json:"name"`
 	}
 	if err := json.Unmarshal(data, &tags); err != nil {
 		return "", "", false, time.Time{}, err
@@ -1151,10 +1212,12 @@ func githubLatestTag(ctx context.Context, repo string) (ver, releaseURL string, 
 	if len(tags) == 0 {
 		return "", "", false, time.Time{}, nil
 	}
-	if strings.TrimSpace(tags[0].Name) == "" {
+	name := strings.TrimSpace(tags[0].Name)
+	if name == "" {
 		return "", "", false, time.Time{}, nil
 	}
-	return normalizeVersion(tags[0].Name), tags[0].HTMLURL, false, time.Time{}, nil
+	page := "https://github.com/" + repo + "/releases/tag/" + url.PathEscape(name)
+	return normalizeVersion(name), page, false, time.Time{}, nil
 }
 
 // versionGreater 判断 latest 是否比 current 新。

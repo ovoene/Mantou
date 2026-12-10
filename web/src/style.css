@@ -152,6 +152,139 @@ body {
   background: var(--mt-overlay);
 }
 
+/* 装饰元素层（components/AppBackdrop.vue）：点阵、圆环、加号、三角、波浪线。
+ *
+ * 叠在背景层（z-index -2）之上、页面内容之下；不挡点击。颜色全部来自主题色，
+ * 每个元素用 currentColor 取所在类的 color。
+ * 整层只有十来个静态 SVG，没有 filter、没有动画，不会像背景模糊那样引出整屏合成层。 */
+.mt-deco {
+  position: fixed;
+  inset: 0;
+  z-index: -1;
+  pointer-events: none;
+  overflow: hidden;
+  /* 粉色不写死：由一个固定的粉调进一点主色，换配色时跟着偏过去，不会与主题打架。 */
+  --mt-deco-pink: color-mix(in srgb, #f49ac1 72%, var(--mt-primary));
+}
+/* 面板内部大部分背景被卡片盖着，装饰只在空隙里隐约露出。 */
+.mt-deco.is-dim {
+  opacity: 0.6;
+}
+.mt-deco .d {
+  position: absolute;
+  display: block;
+  overflow: visible;
+}
+.mt-deco .d > svg {
+  display: block;
+  width: 100%;
+  height: auto;
+  overflow: visible;
+  opacity: var(--o, 1);
+}
+.mt-deco .a-bob {
+  transform: rotate(var(--rot, 0deg));
+}
+/* 小馒头：面皮是固定的暖白，眼睛、腮红与描边跟主题走。 */
+.mt-deco .bun-skin {
+  fill: #fffaf2;
+}
+.mt-deco .bun-cheek {
+  fill: var(--mt-deco-pink);
+  opacity: 0.75;
+}
+.mt-deco .bun-ink {
+  fill: #3a3350;
+}
+.mt-deco .bun-ink-line {
+  stroke: #3a3350;
+}
+
+/* ---- 动态（仅登录页 / 初始化页，见 AppBackdrop 的 live）----
+ * 外层 .d 负责鼠标视差（--px/--py 由组件按指针位置写入，-1～1），
+ * 里层 svg 负责各自的循环动画。分两层是因为二者都要用 transform，写在同一个元素上会互相覆盖。
+ * 只动 transform / opacity；「减少动态效果」由文件末尾的全局规则统一停掉。 */
+.mt-deco.is-live .d {
+  transform: translate(
+    calc(var(--px, 0) * var(--depth, 0px) * -1),
+    calc(var(--py, 0) * var(--depth, 0px) * -1)
+  );
+  transition: transform 0.9s cubic-bezier(0.2, 0.7, 0.2, 1);
+}
+.mt-deco.is-live .a-bob {
+  animation: mt-bob var(--dur, 5s) ease-in-out var(--delay, 0s) infinite;
+}
+.mt-deco.is-live .a-drift {
+  animation: mt-drift var(--dur, 16s) ease-in-out var(--delay, 0s) infinite;
+}
+.mt-deco.is-live .a-twinkle {
+  animation: mt-twinkle var(--dur, 3s) ease-in-out var(--delay, 0s) infinite;
+}
+.mt-deco.is-live .a-sway {
+  animation: mt-sway var(--dur, 7s) ease-in-out var(--delay, 0s) infinite;
+}
+@keyframes mt-bob {
+  0%,
+  100% {
+    transform: translateY(0) rotate(var(--rot, 0deg));
+  }
+  50% {
+    transform: translateY(-10px) rotate(calc(var(--rot, 0deg) + 5deg));
+  }
+}
+@keyframes mt-drift {
+  0%,
+  100% {
+    transform: translateX(0);
+  }
+  50% {
+    transform: translateX(26px);
+  }
+}
+@keyframes mt-twinkle {
+  0%,
+  100% {
+    transform: scale(0.6) rotate(0deg);
+    opacity: calc(var(--o, 1) * 0.35);
+  }
+  50% {
+    transform: scale(1.08) rotate(24deg);
+    opacity: var(--o, 1);
+  }
+}
+@keyframes mt-sway {
+  0%,
+  100% {
+    transform: rotate(-6deg);
+  }
+  50% {
+    transform: rotate(6deg);
+  }
+}
+.mt-deco .c-p {
+  color: var(--mt-primary);
+}
+.mt-deco .c-a {
+  color: var(--mt-accent);
+}
+.mt-deco .c-w {
+  color: var(--mt-warning);
+}
+.mt-deco .c-k {
+  color: var(--mt-deco-pink);
+}
+/* 背景是用户的图片时让开（data-bg 由 stores/appearance.ts 写入）。 */
+:root[data-bg='image'] .mt-deco {
+  display: none;
+}
+/* 深色模式：亮色的小图形在深底上很跳，整体压暗。 */
+:root[data-theme='dark'] .mt-deco {
+  opacity: 0.45;
+}
+:root[data-theme='dark'] .mt-deco.is-dim {
+  opacity: 0.3;
+}
+
 /* 贴合式卡片：实底 + 细边框，不再悬浮/毛玻璃，整页与主题色统一。 */
 .mt-glass {
   background: var(--mt-card-bg);

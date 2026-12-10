@@ -1,11 +1,14 @@
 package server
 
 import (
+	"crypto/sha256"
+	"encoding/base64"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
 	"testing"
+	"testing/fstest"
 
 	"github.com/gin-gonic/gin"
 
@@ -132,7 +135,10 @@ func TestSecurityHeadersOnFrontendPage(t *testing.T) {
 	assertPanelSecurityHeaders(t, rec, "前端页面")
 }
 
-// TestSecurityHeadersCSPStaysFrameOnly CSP 只管 frame-ancestors。
+// TestSecurityHeadersCSPStaysFrameOnly 全局安全头里的 CSP 只管 frame-ancestors。
+//
+// 前端入口页另有一条完整 CSP（serveIndex 覆盖设置，见 panelCSP 与 TestIndexCSPMatchesInlineScript），
+// 那条已随构建产物核对过；这里盯的是 API 等其余响应。
 //
 // 加 default-src / script-src / style-src 是另一件事（抗 XSS），且面板前端在运行期注入
 // style 标签，收紧后必须配合构建产物一起改并逐页在浏览器里验。哪天有人顺手加上，
@@ -148,6 +154,35 @@ func TestSecurityHeadersCSPStaysFrameOnly(t *testing.T) {
 	for _, forbidden := range []string{"default-src", "script-src", "style-src", "connect-src"} {
 		if strings.Contains(csp, forbidden) {
 			t.Errorf("CSP 里出现了 %q：%q —— 这一项要配合前端构建与浏览器回归一起加", forbidden, csp)
+		}
+	}
+}
+
+// 入口页的完整 CSP（审计 N-01/S-07 的第二道防线）：内联的基址脚本按内容哈希放行，
+// 哈希与页面里那段脚本只要差一个字节，浏览器就拒绝执行、前端整页白屏。这里把两边对上。
+func TestIndexCSPMatchesInlineScript(t *testing.T) {
+	for _, base := range []string{"", "/mantou"} {
+		s := &Server{basePath: base, deps: Deps{WebFS: fstest.MapFS{
+			"index.html": {Data: []byte("<!DOCTYPE html><html><head><title>x</title></head><body></body></html>")},
+		}}}
+		html := string(s.buildIndexHTML())
+		i := strings.Index(html, "<script>")
+		j := strings.Index(html, "</script>")
+		if i < 0 || j < i {
+			t.Fatalf("入口页里没有注入基址脚本：%q", html)
+		}
+		sum := sha256.Sum256([]byte(html[i+len("<script>") : j]))
+		want := "'sha256-" + base64.StdEncoding.EncodeToString(sum[:]) + "'"
+		if !strings.Contains(s.indexCSP, want) {
+			t.Errorf("basePath=%q：CSP 里没有内联脚本的哈希 %s：%q", base, want, s.indexCSP)
+		}
+		for _, must := range []string{"script-src 'self'", "object-src 'none'", "frame-ancestors 'none'", "base-uri 'self'"} {
+			if !strings.Contains(s.indexCSP, must) {
+				t.Errorf("CSP 缺少 %q：%q", must, s.indexCSP)
+			}
+		}
+		if strings.Contains(s.indexCSP, "unsafe-inline' ;") || strings.Contains(s.indexCSP, "script-src 'self' 'unsafe") {
+			t.Errorf("script-src 不应开 unsafe-*：%q", s.indexCSP)
 		}
 	}
 }

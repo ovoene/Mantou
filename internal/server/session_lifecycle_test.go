@@ -25,7 +25,7 @@ import (
 // 两者与"令牌时长"（Auth.SessionHours，从登录起算的绝对上限）互不替代，
 // 最后一个用例把这层关系也钉住：活跃请求会推后闲置起点，但绝不延长绝对上限。
 //
-// 测试不去睡 sessionGrace 那 5 秒，而是直接把时间戳挪到过去（见 expireGrace / goIdle）：
+// 测试不去睡 sessionGrace 那 15 秒，而是直接把时间戳挪到过去（见 expireGrace / goIdle）：
 // 本机时钟粒度粗，靠真实等待排先后既慢又容易变成偶发失败。只有一处例外，见
 // TestRevivedSessionSurvivesItsGraceTimer——那一处要验的正是定时器本身的行为。
 
@@ -89,13 +89,13 @@ func expireGrace(t *testing.T, r *sessionRegistry, token string) {
 	e.pendingDeleteAt = time.Now().Add(-time.Second)
 }
 
-// sessionLastSeenAt 返回"最后一次见到"的时刻，即闲置倒数的起点。
+// sessionLastSeenAt 返回闲置倒数的起点（最后一次用户操作，见 sessionEntry.lastActiveAt）。
 func sessionLastSeenAt(t *testing.T, r *sessionRegistry, token string) time.Time {
 	t.Helper()
 	e := sessionEntryOf(t, r, token)
 	r.mu.RLock()
 	defer r.mu.RUnlock()
-	return e.lastSeenAt
+	return e.lastActiveAt
 }
 
 // goIdle 把闲置倒数的起点往前挪 d，模拟这段时间里一个请求都没来。
@@ -113,6 +113,7 @@ func goIdle(t *testing.T, r *sessionRegistry, token string, d time.Duration) {
 		t.Fatal("会话不在表里，无法模拟闲置")
 	}
 	e.lastSeenAt = e.lastSeenAt.Add(-d)
+	e.lastActiveAt = e.lastActiveAt.Add(-d)
 }
 
 // newTestRegistry 建一张会话表，并保证清扫协程随用例结束退出。
@@ -153,6 +154,8 @@ func TestBeaconThenRefreshInsideGraceRevives(t *testing.T) {
 // 真正动手删除的那一步，它到点后会不会误删一个已被刷新救活的会话，只有等它跑过才知道。
 // 用挪时间戳的办法绕不过去——定时器认的是自己的到点时刻，不看条目里的值。
 func TestRevivedSessionSurvivesItsGraceTimer(t *testing.T) {
+	// 并行：要真等满一个宽限期（15 秒），不让它把整包测试串行拖长。
+	t.Parallel()
 	r := newTestRegistry(t)
 	const tok = "token-survive"
 	r.add(tok, testSessionUser, time.Hour)
@@ -251,45 +254,49 @@ func TestIdleTimeoutKillsSession(t *testing.T) {
 	}
 }
 
-// 闲置起点每来一次请求就归零，不累加。
-// 这正是闲置超时与"令牌时长"的分界：它约束的是"多久没人来"，而不是"总共活了多久"，
+// 闲置起点每来一次**用户操作**就归零，不累加。
+// 这正是闲置超时与"令牌时长"的分界：它约束的是"多久没人操作"，而不是"总共活了多久"，
 // 所以把它调短对正常使用没有打扰——只要人还在操作，就永远走不到头。
 func TestIdleTimeoutSlidesOnEveryRequest(t *testing.T) {
 	r := newTestRegistry(t)
 	const idle = 10 * time.Minute
+	const tok = "token-slide"
+	r.add(tok, testSessionUser, time.Hour)
 
-	for _, tc := range []struct {
-		name   string
-		revive bool
-	}{
-		{name: "用户操作", revive: true},
-		// 静默的后台轮询同样算"浏览器还活着"——它恰好证明了闲置超时要判断的那件事。
-		// 这与上面"静默请求不得救活待注销会话"不矛盾：那条走的是宽限标记，两者互不相干。
-		{name: "后台轮询", revive: false},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			tok := "token-slide-" + tc.name
-			r.add(tok, testSessionUser, time.Hour)
+	goIdle(t, r, tok, 9*time.Minute)
+	shifted := sessionLastSeenAt(t, r, tok)
+	if _, ok := r.valid(tok, testSessionUser, true, idle); !ok {
+		t.Fatal("闲置未达阈值时应当放行")
+	}
+	// 直接盯住起点本身有没有被推到当前时刻。
+	// 拿挪动之后的值（9 分钟前）作比较基准，而不是挪动之前的值：后者与"当前时刻"
+	// 只差几十微秒，本机时钟粒度粗到能让两者相等，断言会变成偶发失败。
+	if got := sessionLastSeenAt(t, r, tok); !got.After(shifted) {
+		t.Fatalf("放行时应把闲置起点推到当前时刻，实际仍为 %v", got)
+	}
+	// 再挪 9 分钟。这一步是相对原值减，所以只有"上一次请求确实把起点推后了"
+	// 才会落在 9 分钟前；否则就是从登录起累加的 18 分钟，早过了阈值。
+	goIdle(t, r, tok, 9*time.Minute)
+	if _, ok := r.valid(tok, testSessionUser, true, idle); !ok {
+		t.Fatal("闲置起点应被上一次请求推后，而不是从登录起累加")
+	}
+}
 
-			goIdle(t, r, tok, 9*time.Minute)
-			shifted := sessionLastSeenAt(t, r, tok)
-			if _, ok := r.valid(tok, testSessionUser, tc.revive, idle); !ok {
-				t.Fatal("闲置未达阈值时应当放行")
-			}
-			// 直接盯住起点本身有没有被推到当前时刻。
-			// 拿挪动之后的值（9 分钟前）作比较基准，而不是挪动之前的值：后者与"当前时刻"
-			// 只差几十微秒，本机时钟粒度粗到能让两者相等，断言会变成偶发失败。
-			if got := sessionLastSeenAt(t, r, tok); !got.After(shifted) {
-				t.Fatalf("放行时应把闲置起点推到当前时刻，实际仍为 %v", got)
-			}
+// 审计 N-07：后台轮询（静默请求）只证明浏览器还开着，不算用户操作，不推后闲置起点。
+// 否则只要标签页开着，闲置超时就永远不会触发——"离开电脑忘了关页面"恰是它要兜的场景。
+func TestSilentPollingDoesNotDeferIdleTimeout(t *testing.T) {
+	r := newTestRegistry(t)
+	const idle = 10 * time.Minute
+	const tok = "token-poll"
+	r.add(tok, testSessionUser, time.Hour)
 
-			// 再挪 9 分钟。这一步是相对原值减，所以只有"上一次请求确实把起点推后了"
-			// 才会落在 9 分钟前；否则就是从登录起累加的 18 分钟，早过了阈值。
-			goIdle(t, r, tok, 9*time.Minute)
-			if _, ok := r.valid(tok, testSessionUser, tc.revive, idle); !ok {
-				t.Fatal("闲置起点应被上一次请求推后，而不是从登录起累加")
-			}
-		})
+	goIdle(t, r, tok, 6*time.Minute)
+	if _, ok := r.valid(tok, testSessionUser, false, idle); !ok {
+		t.Fatal("闲置未达阈值时轮询应当放行")
+	}
+	goIdle(t, r, tok, 6*time.Minute) // 距最后一次用户操作已 12 分钟
+	if _, ok := r.valid(tok, testSessionUser, false, idle); ok {
+		t.Fatal("期间只有后台轮询，闲置超时应当触发")
 	}
 }
 

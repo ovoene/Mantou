@@ -15,19 +15,19 @@
   },
   "dependencies": {
     "@element-plus/icons-vue": "^2.3.2",
-    "axios": "^1.21.0",
+    "axios": "^1.22.0",
     "echarts": "^6.1.0",
-    "element-plus": "^2.14.7",
+    "element-plus": "^2.14.9",
     "pinia": "^4.1.0",
-    "vue": "^3.5.44",
-    "vue-i18n": "^11.4.16",
-    "vue-router": "^5.4.0"
+    "vue": "^3.5.47",
+    "vue-i18n": "^11.4.27",
+    "vue-router": "^5.6.1"
   },
   "devDependencies": {
-    "@types/node": "^24.19.2",
-    "@vitejs/plugin-vue": "^6.0.10",
+    "@types/node": "^24.19.4",
+    "@vitejs/plugin-vue": "^6.1.1",
     "typescript": "^5.9.3",
-    "vite": "^8.3.5",
-    "vue-tsc": "^3.3.11"
+    "vite": "^8.4.2",
+    "vue-tsc": "^3.4.1"
   }
 }

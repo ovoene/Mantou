@@ -123,7 +123,7 @@ func (s *Server) registerWebhookReceivers(g *gin.RouterGroup) {
 			}
 			return out
 		},
-		afterDelete: func(id string) { s.deps.Stats.Forget(id) },
+		afterDelete: func(id string) { s.deps.Stats.ForgetRecv(id) },
 		normalize: func(t *config.WebhookReceiver) {
 			config.NormalizeReceiver(t)
 			if t.Token == maskedSecret {
@@ -201,6 +201,11 @@ func validateReceiver(cfg *config.Config, t config.WebhookReceiver) error {
 	}
 	if t.AuthType == "header" && t.AuthHeader == "" {
 		return fmt.Errorf("请求头鉴权必须填写请求头名称")
+	}
+	// 令牌最短长度（审计 N-04）：入站默认不限流，1 个字符的令牌几秒钟就能猜中。
+	// 界面上"生成"按钮给的是 32 位随机串，这条只兜手填与直接调接口的情况。
+	if (t.AuthType == "token" || t.AuthType == "header") && len(t.Token) < minWebhookTokenLen {
+		return fmt.Errorf("令牌至少 %d 个字符（建议直接点「生成」使用随机令牌）", minWebhookTokenLen)
 	}
 	if t.IPFilter {
 		mode, list := "白名单", t.AllowIPs
@@ -468,7 +473,7 @@ func (s *Server) registerNotifyTargets(g *gin.RouterGroup) {
 			}
 			return out
 		},
-		afterDelete: func(id string) { s.deps.Stats.Forget(id) },
+		afterDelete: func(id string) { s.deps.Stats.ForgetSend(id) },
 		normalize: func(t *config.NotifyTarget) {
 			config.NormalizeNotifyTarget(t)
 			s.restoreTargetSecrets(t)
@@ -1453,3 +1458,6 @@ func (s *Server) handleNotifyTest(c *gin.Context) {
 	// 接收端本就在内网的自建场景，那个取舍写在 config.Security 上，不在这里翻案。
 	respondOK(c, gin.H{"ok": true, "costMs": r.CostMS, "status": r.Status})
 }
+
+// minWebhookTokenLen 消息路由入站令牌的最短长度（审计 N-04）。
+const minWebhookTokenLen = 16

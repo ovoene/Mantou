@@ -92,15 +92,43 @@ func TestCheckRedirectDropsCustomHeadersAcrossHosts(t *testing.T) {
 // 同主机跳转不能摘头：否则「HTTP 301 到同一台机器的另一个路径」这种最常见的
 // 跳转会让凭证凭空消失，功能直接坏掉。这条是上面那条的反向保护。
 func TestCheckRedirectKeepsHeadersOnSameHost(t *testing.T) {
-	h := redirectHop(t, "127.0.0.1", "127.0.0.1", map[string]string{
-		"X-Api-Key": "同主机应保留",
-	})
-	if got := h.Get("X-Api-Key"); got != "同主机应保留" {
-		t.Errorf("同主机跳转不该摘头，实际 %q", got)
+	got := make(chan string, 1)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/a" {
+			http.Redirect(w, r, "/b", http.StatusFound)
+			return
+		}
+		got <- r.Header.Get("X-Api-Key")
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer srv.Close()
+	req, err := http.NewRequest(http.MethodGet, srv.URL+"/a", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("X-Api-Key", "同主机应保留")
+	resp, err := HTTPClient(false, 5*time.Second).Do(req)
+	if err != nil {
+		t.Fatalf("请求失败：%v", err)
+	}
+	resp.Body.Close()
+	if v := <-got; v != "同主机应保留" {
+		t.Errorf("同主机同端口跳转不该摘头，实际 %q", v)
 	}
 }
 
-// keepsHeadersAcross 的判据表：主机名相同**且**没从 https 掉到 http 才留头。
+// 同主机、不同端口：常是互不相干的两个服务，凭证头不能跟过去（审计 S-06）。
+func TestCheckRedirectDropsHeadersAcrossPorts(t *testing.T) {
+	h := redirectHop(t, "127.0.0.1", "127.0.0.1", map[string]string{
+		"X-Api-Key": "换端口应摘掉",
+	})
+	if got := h.Get("X-Api-Key"); got != "" {
+		t.Errorf("跨端口跳转不该带凭证头，实际 %q", got)
+	}
+}
+
+// keepsHeadersAcross 的判据表：主机名、端口都相同**且**没从 https 掉到 http 才留头；
+// 唯一的例外是同主机从 http 缺省端口升级到 https 缺省端口（最常见的 301 升级）。
 func TestKeepsHeadersAcross(t *testing.T) {
 	cases := []struct {
 		from, to string
@@ -108,10 +136,12 @@ func TestKeepsHeadersAcross(t *testing.T) {
 	}{
 		{"https://h.example.com/a", "https://h.example.com/b", true},
 		{"http://h.example.com/a", "http://h.example.com/b", true},
-		{"http://h.example.com/a", "https://h.example.com/b", true},     // 升级到 https 没问题
-		{"https://h.example.com/a", "https://h.example.com:8443", true}, // 换端口仍是同一家
-		{"https://H.Example.com/a", "https://h.example.com/b", true},    // 主机名大小写不算区别
-		{"https://h.example.com/a", "http://h.example.com/b", false},    // 降级：头会明文过线
+		{"http://h.example.com/a", "https://h.example.com/b", true},       // 升级到 https 没问题
+		{"https://h.example.com/a", "https://h.example.com:8443", false},  // 换端口常是另一个服务
+		{"https://h.example.com/a", "https://h.example.com:443/b", true},  // 显式写出缺省端口不算换
+		{"http://h.example.com:8080/a", "https://h.example.com/b", false}, // 非缺省端口的"升级"是换服务
+		{"https://H.Example.com/a", "https://h.example.com/b", true},      // 主机名大小写不算区别
+		{"https://h.example.com/a", "http://h.example.com/b", false},      // 降级：头会明文过线
 		{"https://h.example.com/a", "https://evil.example.com/b", false},
 		{"https://h.example.com/a", "https://h.example.com.evil.net/b", false}, // 后缀骗不过全等比较
 	}

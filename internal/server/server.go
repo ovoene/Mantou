@@ -2,8 +2,10 @@ package server
 
 import (
 	"context"
+	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -117,8 +119,12 @@ type Server struct {
 	// 与 firewall 是两套独立机制，各管各的范围。
 	gfw          *inboundfw.Firewall
 	dnsProviders []dnsprovider.Info
-	basePath     string // 规范化后的访问路径前缀（""或"/xxx"）
-	indexHTML    []byte // 注入 <base> 与运行期基址变量后的前端入口页（见 buildIndexHTML）
+	basePath     string           // 规范化后的访问路径前缀（""或"/xxx"）
+	indexHTML    []byte           // 注入 <base> 与运行期基址变量后的前端入口页（见 buildIndexHTML）
+	indexCSP     string           // 入口页的内容安全策略（含内联基址脚本的哈希，见 buildIndexHTML）
+	accountGate  accountThrottle  // 账户级全局登录限速（审计 N-02，见 accountThrottle）
+	knownGood    knownGoodSources // 近期成功登录过的来源，免受全局限速（见 knownGoodSources）
+	crossSiteLog logThrottle      // 跨站拒绝日志限频（审计 S-02，见 rejectCrossSite）
 	// assetETags 嵌入前端资源的强校验符，键是嵌入 FS 内的相对路径。
 	// 启动时算一次（见 assets.go）；只存哈希串，不存文件内容。
 	assetETags map[string]string
@@ -177,6 +183,11 @@ func New(deps Deps) *Server {
 	}
 	s.indexHTML = s.buildIndexHTML()
 	s.assetETags = buildAssetETags(deps.WebFS)
+	// 反代据此只去掉本机面板正在使用的会话 Cookie（见 auth.StripPanelCookies）。
+	// 面板在进程内重启会新建 Server 与会话表，这里随之换成新表。
+	if deps.Web != nil {
+		deps.Web.SetPanelSessionCheck(s.sessions.live)
+	}
 
 	gin.SetMode(gin.ReleaseMode)
 	r := gin.New()
@@ -353,6 +364,16 @@ func (s *Server) registerRoutes(r *gin.Engine) {
 		root.GET("/uploads/*filepath", s.authRequired(), func(c *gin.Context) {
 			c.Header("X-Content-Type-Options", "nosniff")
 			c.Header("Cache-Control", "private")
+			// 审计 N-01：这里是面板同源。即便磁盘上混进了别的文件（手放、旧版本导入），
+			// 也只按图片白名单发出，Content-Type 由扩展名白名单决定而不是交给 ServeContent 猜；
+			// 再加一道沙箱 CSP，万一浏览器把它当文档打开也执行不了任何脚本。
+			ct, ok := uploadContentTypes[strings.ToLower(filepath.Ext(c.Param("filepath")))]
+			if !ok {
+				c.Status(http.StatusNotFound)
+				return
+			}
+			c.Header("Content-Security-Policy", "default-src 'none'; sandbox")
+			c.Header("Content-Type", ct)
 			// 取路由参数而不是剥 URL 前缀：子路径部署（/mantou/uploads/xx）下访问前缀已由
 			// gin 匹配时吃掉，这里拿到的就是 /bg-xxx.png，不必再自己拼 basePath。
 			f, err := uploadRoot.Open(c.Param("filepath"))
@@ -743,6 +764,9 @@ func (s *Server) serveIndex(c *gin.Context, fileServer http.Handler) {
 	// 继续向已废弃的子路径发起 API 请求（典型表现：关于页版本显示「未知」）。
 	c.Header("Cache-Control", "no-store")
 	if len(s.indexHTML) > 0 {
+		if s.indexCSP != "" {
+			c.Header("Content-Security-Policy", s.indexCSP)
+		}
 		c.Data(http.StatusOK, "text/html; charset=utf-8", s.indexHTML)
 		return
 	}
@@ -783,8 +807,10 @@ func (s *Server) buildIndexHTML() []byte {
 	//
 	// 转义不能省：basePath 来自配置文件，normalizeBasePath 已把字符集限死（见那里的
 	// 说明），这里再转义一遍是为了防「哪天放宽了字符集」——属性里逃出一个引号就是注入。
+	script := `window.__MANTOU_BASE__=` + jsString(s.basePath) + `;`
 	inject := `<base href="` + htmlpkg.EscapeString(s.basePath+"/") + `">` +
-		`<script>window.__MANTOU_BASE__=` + jsString(s.basePath) + `;</script>`
+		`<script>` + script + `</script>`
+	s.indexCSP = panelCSP(script)
 	html := string(data)
 	if idx := strings.Index(html, "<head>"); idx >= 0 {
 		pos := idx + len("<head>")
@@ -793,6 +819,28 @@ func (s *Server) buildIndexHTML() []byte {
 		html = inject + html
 	}
 	return []byte(html)
+}
+
+// panelCSP 生成面板入口页的内容安全策略（审计 N-01 / S-07 的第二道防线）。
+//
+// 脚本只允许同源文件与这一段注入的基址脚本（按内容哈希放行，不开 'unsafe-inline'），
+// 于是即便哪里混进了一段可控的 HTML，也执行不了内联或外站脚本。
+// 样式要开 'unsafe-inline'：组件库大量使用 style 属性，CSS 变量也是运行期写进去的。
+// 图片放行同源、data:/blob: 与 https:——外观设置的背景图允许填外站 https 图片地址，
+// 图片不执行脚本，放开它只换来"外站知道有人打开了面板"这一点隐私代价。
+// frame-ancestors 与全局安全头里那条一致，这里整条覆盖时要带上。
+func panelCSP(inlineScript string) string {
+	sum := sha256.Sum256([]byte(inlineScript))
+	return "default-src 'self'; " +
+		"script-src 'self' 'sha256-" + base64.StdEncoding.EncodeToString(sum[:]) + "'; " +
+		"style-src 'self' 'unsafe-inline'; " +
+		"img-src 'self' data: blob: https:; " +
+		"font-src 'self' data:; " +
+		"connect-src 'self'; " +
+		"object-src 'none'; " +
+		"base-uri 'self'; " +
+		"form-action 'self'; " +
+		"frame-ancestors 'none'"
 }
 
 // jsString 返回可安全嵌入 <script> 的 JSON 字符串字面量。

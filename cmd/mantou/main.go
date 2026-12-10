@@ -209,6 +209,9 @@ func servePanels(baseDeps server.Deps, log *logx.Logger, lock *lockfile.Lock) er
 		}
 	}
 
+	// stopScheduler 供换进程那一支显式收尾用（syscall.Exec 不跑 defer，见下）。
+	stopScheduler := func() {}
+
 	// 定时重启：到点了走与自更新完全相同的那条通道，只是二进制还是自己。
 	// 复用 execCh 顺带带来一个好处——自更新与定时重启天然互斥，不会同时动进程。
 	if exePath, err := os.Executable(); err != nil {
@@ -223,6 +226,7 @@ func servePanels(baseDeps server.Deps, log *logx.Logger, lock *lockfile.Lock) er
 		})
 		scheduler.Start()
 		defer scheduler.Stop()
+		stopScheduler = scheduler.Stop // Stop 可重复调用（第二次是空操作）
 	}
 
 	for {
@@ -286,6 +290,13 @@ func servePanels(baseDeps server.Deps, log *logx.Logger, lock *lockfile.Lock) er
 			if baseDeps.Modules != nil {
 				baseDeps.Modules.CloseAll()
 			}
+			// 后台调度器与指标采集器也显式停掉（审计 R-03）：它们在 run() 的 defer 栈里，
+			// 换进程时不会执行。Windows 上父子进程有一瞬间同时活着，留着它们就多出一段
+			// 两个进程同时采样、同时可能触发定时重启的窗口。
+			stopScheduler()
+			if baseDeps.Metrics != nil {
+				baseDeps.Metrics.Stop()
+			}
 			// 数据目录锁：在拉起新进程之前显式放掉。
 			//
 			// unix 上 syscall.Exec 会关掉这个 fd（Go 开文件一律带 O_CLOEXEC），锁本来就会随之释放；
@@ -294,6 +305,12 @@ func servePanels(baseDeps server.Deps, log *logx.Logger, lock *lockfile.Lock) er
 			// 那就等于一次重启把面板永久关掉了。
 			if e := lock.Release(); e != nil {
 				log.Warn("释放数据目录锁失败", "error", e.Error())
+			}
+			// 日志文件句柄最后关（审计 R-03）：Windows 上新进程启动时若立刻触发日志轮转，
+			// 对一个仍被父进程打开着的 mantou.log 做 Rename 会被系统拒绝。
+			// 关掉之后父进程这一侧的日志只剩控制台，所以这一步排在所有收尾日志之后。
+			if baseDeps.LogFile != nil {
+				_ = baseDeps.LogFile.Close()
 			}
 			if e := execSelf(path); e != nil {
 				// 走到这里已经没有回退：监听关了、模块关了、配置管理器也 Close 了，

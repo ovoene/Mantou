@@ -54,6 +54,7 @@ func Build(log *logx.Logger, cfgMgr *config.Manager, dataDir string) *App {
 
 	ddnsMod := ddns.New(log, cfgMgr)
 	webMod := webservice.New(log)
+	webMod.SetDataDir(dataDir) // 静态站点运行期复核根目录要用（审计 S-01）
 	fwdMod := forward.New(log, cfgMgr)
 	wolMod := wol.New(log, stats)
 	cronMod := cron.New(log, cfgMgr)

@@ -139,6 +139,9 @@ type panelFirewall struct {
 	logMu      sync.Mutex
 	lastBanLog time.Time
 	banSkipped int
+
+	// lastProxyWarn 上一次就「面板经本机反向代理访问」告警的时刻（UnixNano），见 warnLocalProxy。
+	lastProxyWarn atomic.Int64
 }
 
 func newPanelFirewall(cfg *config.Manager, log *logx.Logger) *panelFirewall {
@@ -561,6 +564,37 @@ func (f *panelFirewall) wrapListener(ln net.Listener) net.Listener {
 // 位置：紧跟 gin.CustomRecovery 之后、其余一切之前。
 // 恢复中间件必须在最外层（它要兜住这里面的任何 panic），除此之外没有任何东西
 // 该排在访问控制前面——被拒的来源不该有机会触发日志、压缩、CSRF 判定等任何工作。
+// localProxyWarnEvery 「面板经本机反向代理访问」告警的最小间隔。
+const localProxyWarnEvery = 6 * time.Hour
+
+// hasProxyHeaders 请求是否带着反向代理才会加的来源头。
+func hasProxyHeaders(r *http.Request) bool {
+	return r.Header.Get("X-Forwarded-For") != "" || r.Header.Get("X-Real-IP") != "" ||
+		r.Header.Get("Forwarded") != ""
+}
+
+// warnLocalProxy 面板请求来自本机回环、却带着代理头：前面多半架着一层本机反向代理
+// （nginx、Caddy、frp 的本地端……）。
+//
+// 这种部署下入站防护实际上不起作用，而且没有任何报错：本机回环永远放行（那是留给管理员
+// 自救的通道），于是「仅局域网」、拒绝名单、自动封禁对所有经代理进来的访客都失效；登录
+// 限流也把所有人算进同一个来源，任何人连错几次密码就能把管理员一起锁在门外。
+// 面板不采信代理头（谁都能伪造），所以不能替用户"修好"它，只能把情况说清楚。
+// 限频告警：每个请求都会命中这条分支，不限频会刷满日志。
+func (f *panelFirewall) warnLocalProxy(now time.Time) {
+	last := f.lastProxyWarn.Load()
+	if last != 0 && now.Sub(time.Unix(0, last)) < localProxyWarnEvery {
+		return
+	}
+	if !f.lastProxyWarn.CompareAndSwap(last, now.UnixNano()) {
+		return
+	}
+	f.log.Warn("面板请求经本机反向代理转入：所有访客都显示为本机地址，"+
+		"入站防护（仅局域网 / 拒绝名单 / 自动封禁）与登录限流的来源判定都会失效。"+
+		"请在反向代理那一层做访问控制，或让面板端口直接对外、不经本机代理",
+		"hint", "同理，Docker 无 root 模式、经 docker-proxy 转发的 IPv6 等部署下，访客也会显示为网关地址")
+}
+
 func (s *Server) firewallGuard() gin.HandlerFunc {
 	f := s.firewall
 	return func(c *gin.Context) {
@@ -582,6 +616,9 @@ func (s *Server) firewallGuard() gin.HandlerFunc {
 		who := ipx.RemoteHost(c.Request.RemoteAddr)
 		if ip != nil {
 			who = ip.String()
+		}
+		if ip != nil && ip.IsLoopback() && hasProxyHeaders(c.Request) {
+			f.warnLocalProxy(time.Now())
 		}
 		if v := f.decide(lists, ip); v != fwPass {
 			f.log.Debug("面板入站防护拦截请求",

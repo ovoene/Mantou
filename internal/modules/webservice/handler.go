@@ -12,7 +12,6 @@ import (
 	"net/url"
 	"os"
 	"path"
-	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
@@ -20,8 +19,10 @@ import (
 	"sync/atomic"
 	"time"
 
+	"mantou/internal/auth"
 	"mantou/internal/config"
 	"mantou/internal/errpage"
+	"mantou/internal/fsx"
 	"mantou/internal/httpx"
 	"mantou/internal/ipx"
 	"mantou/internal/logx"
@@ -49,7 +50,7 @@ func buildChildHandler(m *Module, service string, ch config.WebChild) (http.Hand
 		// Intercept 贴着文件服务器：http.FileServer 找不到文件时写的是
 		// "404 page not found" 一行纯文本，那正是要换掉的"默认显示"。
 		// 必须在压缩之内（更靠里），否则扣下来的响应体是压过的。
-		base = errpage.Intercept(staticHandler(ch))
+		base = errpage.Intercept(staticHandlerIn(ch, m.DataDir()))
 		if ch.Static.Gzip {
 			// 只压静态路径，且包在访问控制之内：
 			//   - 不包反向代理——后端很可能已经压过（重复压缩纯耗 CPU，还要处理 Content-Encoding
@@ -174,24 +175,20 @@ func (m *Module) instrument(service string, ch config.WebChild, counter *int64, 
 	})
 }
 
-func staticHandler(ch config.WebChild) http.Handler {
+func staticHandler(ch config.WebChild) http.Handler { return staticHandlerIn(ch, "") }
+
+// staticHandlerIn 构建静态站点处理器。dataDir 是本进程实际的数据目录。
+//
+// 防御性校验：即便配置绕过了保存期校验（手改配置、旧版本导入），运行期也按与保存时
+// 完全相同的规则（fsx.CheckStaticRoot：系统敏感目录、数据目录、符号链接解析）再判一次。
+// 早先这里只认 "/data"，原生部署的数据目录（./data、/var/lib/mantou）完全不拦（审计 S-01）。
+func staticHandlerIn(ch config.WebChild, dataDir string) http.Handler {
 	root := ch.Static.Root
-	// 防御性校验：即便配置绕过保存期校验，也拒绝把系统根目录或数据目录当作静态根暴露。
-	// 比较前统一成正斜杠：Windows 上 filepath.Clean("/") 得到的是 `\`。
-	clean := filepath.ToSlash(filepath.Clean(root))
-	if vol := filepath.VolumeName(filepath.Clean(root)); vol != "" {
-		// 盘符根：C:\ 与 C:（Clean 后成 "C:."）都要算。
-		clean = strings.TrimPrefix(clean, filepath.ToSlash(vol))
-		if clean == "" || clean == "." {
-			clean = "/"
-		}
-	}
-	if strings.TrimSpace(root) == "" || clean == "/" || clean == "." || clean == ".." ||
-		clean == "/data" || strings.HasPrefix(clean, "/data/") {
+	if err := fsx.CheckStaticRoot(root, dataDir); err != nil {
 		// 原因只进日志。这一页是给公网访客看的，写上"去哪个页面改哪个字段"等于
 		// 把管理面的存在与位置告诉正在扫路径的人；管理员从日志与站点配置页都能看到真因。
 		logx.L().Warn("静态站点的根目录配置不合法，该子项将对访客返回 500",
-			"childId", ch.ID, "root", root)
+			"childId", ch.ID, "root", root, "reason", err.Error())
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			errpage.Write(w, r, errpage.Page{
 				Status: http.StatusInternalServerError,
@@ -591,6 +588,9 @@ func proxyHandler(m *Module, service string, ch config.WebChild) (http.Handler, 
 			// 限流、审计全部跟着失真，而这几样恰恰是它们该挡住的东西。
 			// 只有开了「信任上游代理头」才说明 mantou 前面真有一层可信代理，
 			// 那时才该保留它送来的链条（与入站侧的 HTTPS 判定同一个开关）。
+			// 本机面板的会话 Cookie 不往后端送（见 auth.StripPanelCookies）：Cookie 不分端口，
+			// 同主机名下访问反代站点时，浏览器会把面板的会话也一起带过来。
+			auth.StripPanelCookies(out.Header, m.panelSessionCheck())
 			clientHost := ipx.RemoteHost(in.RemoteAddr)
 			if prior := in.Header.Get("X-Forwarded-For"); trustProxy && prior != "" {
 				out.Header.Set("X-Forwarded-For", prior+", "+clientHost)

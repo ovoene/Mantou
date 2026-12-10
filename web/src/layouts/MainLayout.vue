@@ -272,7 +272,7 @@ async function submitAccount() {
 </script>
 
 <template>
-  <AppBackdrop />
+  <AppBackdrop dim />
   <div class="layout" :class="{ collapsed }">
     <aside class="sidebar mt-glass">
       <div class="brand">

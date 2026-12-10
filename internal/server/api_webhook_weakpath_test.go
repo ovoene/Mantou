@@ -74,7 +74,7 @@ func TestWeakPathStillSaves(t *testing.T) {
 	}{
 		{name: "短路径且不校验（正是提示针对的组合）", path: "hook", authType: "none"},
 		{name: "短到只有一个字符", path: "a", authType: "none"},
-		{name: "短路径但配了令牌", path: "hook2", authType: "token", token: "s3cret"},
+		{name: "短路径但配了令牌", path: "hook2", authType: "token", token: "s3cret-0123456789abcdef"},
 		{name: "长路径不校验", path: "0123456789abcdef0123456789abcdef", authType: "none"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

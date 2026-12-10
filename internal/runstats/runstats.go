@@ -203,6 +203,28 @@ func (s *Store) Forget(id string) {
 	delete(s.m, key{kindWake, id})
 }
 
+// ForgetRecv / ForgetSend / ForgetWake 只删指定类别下该 ID 的统计（审计 L-06）。
+//
+// Forget 会把三类同 ID 的键一起删掉：ID 是 12 位随机 hex，自然碰撞几乎不可能，
+// 但导入备份或手改配置可以让两类资源用上同一个 ID，删一个接收器就把同名通知目标的计数也清了。
+// 删除资源时应调用与其类别对应的这一组。
+func (s *Store) ForgetRecv(id string) { s.forget(kindRecv, id) }
+
+// ForgetSend 见 ForgetRecv。
+func (s *Store) ForgetSend(id string) { s.forget(kindSend, id) }
+
+// ForgetWake 见 ForgetRecv。
+func (s *Store) ForgetWake(id string) { s.forget(kindWake, id) }
+
+func (s *Store) forget(k kind, id string) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.m, key{k, id})
+}
+
 // Reset 清空全部统计。用于「清空统计」这类显式操作与测试。
 func (s *Store) Reset() {
 	if s == nil {

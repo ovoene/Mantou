@@ -54,39 +54,48 @@ func TestUploadsWebPNeverCompressed(t *testing.T) {
 	}
 }
 
-// Range 请求必须原样透传。这条测试故意用**可压缩**的文本文件而不是图片：
-// 图片会先被内容类型闸挡掉，那样即便 Range 闸与状态码闸全被拆掉测试也照样通过，
-// 盯不住任何东西。用文本文件时，拦住它的只能是 Range 闸或 206 状态码闸。
-// 片段也必须大于体积闸，否则"没被压"可能只是因为片段太小。
-func TestUploadsRangeRequestStaysIntact(t *testing.T) {
-	const span = 4 << 10
-	if span <= httpx.GzipMinSize {
-		t.Fatalf("测试前提不成立：取的片段 %d 字节没超过体积闸 %d", span, httpx.GzipMinSize)
+// 审计 N-01：/uploads 是面板同源，只按图片白名单发出。
+// 非图片（.txt / .html / .svg）一律 404；图片照常可用，Range 请求仍按 206 原样透传。
+// （gzip 的 Range 闸本身由 httpx 包的测试盯着；这里发出的只剩图片，本来就不在可压缩类型里。）
+func TestUploadsServesOnlyWhitelistedImages(t *testing.T) {
+	png := append([]byte{0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A}, bytes.Repeat([]byte{0}, 8<<10)...)
+	engine, cookie := uploadsEnv(t, "", map[string][]byte{
+		"notes.txt": []byte("plain"),
+		"x.html":    []byte("<script>alert(1)</script>"),
+		"x.svg":     []byte("<svg onload=alert(1)>"),
+		"bg.png":    png,
+	})
+	for _, name := range []string{"notes.txt", "x.html", "x.svg"} {
+		req := httptest.NewRequest(http.MethodGet, "/uploads/"+name, nil)
+		req.Header.Set("Cookie", cookie)
+		rec := httptest.NewRecorder()
+		engine.ServeHTTP(rec, req)
+		if rec.Code != http.StatusNotFound {
+			t.Errorf("%s 不是白名单图片，应 404，实际 %d", name, rec.Code)
+		}
 	}
-	body := []byte(strings.Repeat("mantou uploads plain text 0123456789\n", 400)) // 远大于 span
-	engine, cookie := uploadsEnv(t, "", map[string][]byte{"notes.txt": body})
 
-	req := httptest.NewRequest(http.MethodGet, "/uploads/notes.txt", nil)
+	const span = 4 << 10
+	req := httptest.NewRequest(http.MethodGet, "/uploads/bg.png", nil)
 	req.Header.Set("Accept-Encoding", "gzip")
 	req.Header.Set("Cookie", cookie)
 	req.Header.Set("Range", "bytes=0-"+strconv.Itoa(span-1))
 	rec := httptest.NewRecorder()
 	engine.ServeHTTP(rec, req)
 	res := rec.Result()
-
 	if res.StatusCode != http.StatusPartialContent {
-		t.Fatalf("范围请求应当 206，实际 %d", res.StatusCode)
+		t.Fatalf("图片的范围请求应当 206，实际 %d", res.StatusCode)
 	}
-	if ct := res.Header.Get("Content-Type"); !httpx.CompressibleType(ct) {
-		t.Fatalf("测试前提不成立：内容类型 %q 本身就不可压缩，拦住它的不是 Range 闸", ct)
+	if ct := res.Header.Get("Content-Type"); ct != "image/png" {
+		t.Errorf("Content-Type 应由扩展名白名单决定为 image/png，实际 %q", ct)
+	}
+	if csp := res.Header.Get("Content-Security-Policy"); !strings.Contains(csp, "sandbox") {
+		t.Errorf("上传文件应带沙箱 CSP，实际 %q", csp)
 	}
 	if got := res.Header.Get("Content-Encoding"); got != "" {
-		t.Fatalf("206 的 body 是按未压缩偏移切出来的，压了就与 Content-Range 自相矛盾（%q）", got)
+		t.Errorf("206 不应被压缩（%q）", got)
 	}
-	if got := res.Header.Get("Content-Range"); got == "" {
-		t.Error("206 必须带 Content-Range")
-	}
-	if got := rec.Body.Bytes(); !bytes.Equal(got, body[:span]) {
+	if got := rec.Body.Bytes(); !bytes.Equal(got, png[:span]) {
 		t.Errorf("范围内容不正确（%d 字节）", len(got))
 	}
 }

@@ -29,7 +29,6 @@ app.mount('#app')
 // 仅当本标签是「最后一个存活标签」时才发信标，关掉多个标签中的某一个不登出。
 // 刷新判定：pagehide 时写入 sessionStorage 标记，下一次 load 若读到该标记即视为刷新，不发送信标。
 const TABS_KEY = 'mantou_tabs' // 存活标签心跳表：tabId -> 最近心跳时间戳(ms)
-const RELOAD_MARKER = 'mantou_reload_marker' // sessionStorage：上一页面卸载标记，用于区分刷新
 const HEARTBEAT_TTL = 15000 // 心跳过期时间（ms），超过即视为标签已失效
 const HEARTBEAT_INTERVAL = 5000 // 心跳写入间隔（ms）
 
@@ -75,9 +74,14 @@ function pruneTabs(): Record<string, number> {
 
 function attachLogoutOnUnload() {
   const id = myTabId()
-  // 刷新判定：本标签上一轮卸载写过标记 → 本次 load 是刷新，不登出。
-  const isReload = sessionStorage.getItem(RELOAD_MARKER) === '1'
-  if (isReload) sessionStorage.removeItem(RELOAD_MARKER)
+  // 不在前端区分「刷新」与「关闭」（审计 L-01）。
+  //
+  // 早先的做法是加载时读一次「上一页卸载过」的标记并把结果定死在闭包里，而每次卸载都会写这个标记：
+  // 刷新过一次之后 isReload 恒为 true，此后真正关掉最后一个标签也不再发信标，
+  // 「关闭页面即退出」从第一次刷新起就失效了；反过来首次刷新又会误发一次信标。
+  // pagehide 本身分不清这两件事，所以干脆每次最后一个标签卸载都发软注销信标，
+  // 由服务端的宽限期（session.go 的 sessionGrace）把紧接着到来的刷新请求救回来——
+  // 这正是那段宽限期本来的设计意图。
 
   // 登记本标签心跳（顺便在加载时清理其它崩溃标签）。
   const beat = () => {
@@ -86,7 +90,7 @@ function attachLogoutOnUnload() {
     writeTabs(t)
   }
   beat()
-  const hb = window.setInterval(beat, HEARTBEAT_INTERVAL)
+  let hb = window.setInterval(beat, HEARTBEAT_INTERVAL)
 
   const sendLogoutBeacon = () => {
     try {
@@ -110,15 +114,16 @@ function attachLogoutOnUnload() {
       if (now - t[k] > HEARTBEAT_TTL) delete t[k]
     }
     writeTabs(t)
-    // 标记「即将卸载」，供下一次 load 判定是否为刷新（刷新则不发信标）。
-    try {
-      sessionStorage.setItem(RELOAD_MARKER, '1')
-    } catch {
-      /* ignore */
-    }
-    // 仅「最后一个存活标签真实关闭（非刷新）」才发送软注销信标。
-    if (Object.keys(t).length <= 0 && !isReload) sendLogoutBeacon()
+    // 最后一个存活标签卸载（关闭或刷新）就发软注销信标；刷新由服务端宽限期救活。
+    if (Object.keys(t).length <= 0) sendLogoutBeacon()
   }
   window.addEventListener('pagehide', onUnload)
+  // 从往返缓存（bfcache）恢复时 pagehide 已经跑过：重新登记心跳。
+  // 若信标已让会话进入宽限，恢复后的下一次请求同样会把它救回来。
+  window.addEventListener('pageshow', (e) => {
+    if (!e.persisted) return
+    beat()
+    hb = window.setInterval(beat, HEARTBEAT_INTERVAL)
+  })
 }
 attachLogoutOnUnload()

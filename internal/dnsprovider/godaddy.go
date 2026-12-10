@@ -8,6 +8,8 @@ import (
 	"io"
 	"net/http"
 	"time"
+
+	"mantou/internal/netguard"
 )
 
 // godaddyProvider 通过 GoDaddy v1 API 管理解析记录。
@@ -175,7 +177,7 @@ func (p *godaddyProvider) request(ctx context.Context, auth, method, endpoint st
 	req.Header.Set("Content-Type", "application/json")
 	resp, err := client.Do(req)
 	if err != nil {
-		return 0, nil, err
+		return 0, nil, netguard.RedactURLError(err)
 	}
 	defer resp.Body.Close()
 	data, _ := io.ReadAll(io.LimitReader(resp.Body, 128*1024))

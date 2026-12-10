@@ -11,6 +11,8 @@ import (
 	"slices"
 	"strings"
 	"time"
+
+	"mantou/internal/netguard"
 )
 
 // baiduProvider 通过百度智能云「云解析 DNS」（BCE bce-auth-v1 签名）管理解析记录。
@@ -160,7 +162,10 @@ func (p *baiduProvider) call(ctx context.Context, secrets map[string]string, met
 
 	authorization := authPrefix + "/" + signedHeaders + "/" + signature
 
-	rawURL := baiduEndpoint + path
+	// 请求行用的路径必须与签名里的 canonicalURI 是同一份编码（审计 L-06）：
+	// zone 或记录 ID 里一旦出现需要转义的字符，签的是编码后的路径、发的却是原样路径，
+	// 服务端按收到的路径重算签名就对不上，只会回一个看不出原因的鉴权失败。
+	rawURL := baiduEndpoint + canonicalURI
 	if canonicalQuery != "" {
 		rawURL += "?" + canonicalQuery
 	}
@@ -182,7 +187,7 @@ func (p *baiduProvider) call(ctx context.Context, secrets map[string]string, met
 	client := httpClient(20 * time.Second)
 	resp, err := client.Do(httpReq)
 	if err != nil {
-		return err
+		return netguard.RedactURLError(err)
 	}
 	defer resp.Body.Close()
 	data, _ := io.ReadAll(io.LimitReader(resp.Body, 256*1024))

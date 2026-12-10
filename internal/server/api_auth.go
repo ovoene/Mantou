@@ -3,6 +3,7 @@ package server
 import (
 	"crypto/subtle"
 	"fmt"
+	"net"
 	"net/http"
 	"strconv"
 	"strings"
@@ -53,7 +54,68 @@ func panelHasAdmin(a config.Auth) bool {
 }
 
 // handleInitSetup 完成首次初始化：设置管理员账号密码。仅在未初始化时可用。
+// setupHostSuffixes 局域网专用的域名后缀：公网上没有人能注册它们，也就没法拿来做 DNS 重绑定。
+var setupHostSuffixes = []string{".local", ".lan", ".home.arpa", ".internal", ".localdomain", ".home", ".localhost"}
+
+// setupHostAllowed 初始化接口只接受"不可能被外人控制解析"的访问地址。
+//
+// 为什么：面板还没初始化时，谁先调 /api/init/setup 谁就是管理员。入站防护默认只放局域网，
+// 可 DNS 重绑定能绕过它——局域网里的人打开一个恶意网页，那个网页把自己的域名改解析到面板
+// 的内网 IP，再用这个人的浏览器去调初始化接口：来源是局域网地址，防火墙放行；Origin 与
+// Host 都是那个恶意域名，同源检查也放行。
+//
+// 能挡住它的是 Host：重绑定攻击用的一定是攻击者自己能控制解析的域名。所以初始化时只认
+//   - IP 字面量（含公网 IP：那是访问者自己填的地址，不经任何人的 DNS）；
+//   - localhost、不带点的主机名（nas、router），以及 .local / .lan / .home.arpa 等局域网后缀；
+//   - 已配置的面板 HTTPS 域名（管理员手改配置写进去的，不是外人能指定的）。
+//
+// Docker 端口映射、路由器端口转发都不改 Host，不受影响。只有"用公网域名打开一个还没初始化的
+// 面板"会被拦，改用 IP 打开一次即可；初始化之后这里不再起作用。
+//
+// 前端 Setup.vue 的 setupHostLooksAllowed 照这份规则提前给出提示，两处要一起改。
+// 它只是提示，放不放行以这里为准；/init/status 刻意不多回字段（免鉴权接口只回 initialized）。
+func setupHostAllowed(hostport string, cfg *config.Config) bool {
+	host := strings.TrimSpace(hostport)
+	if h, _, err := net.SplitHostPort(host); err == nil {
+		host = h
+	}
+	host = strings.TrimSuffix(strings.Trim(host, "[]"), ".")
+	if i := strings.IndexByte(host, '%'); i >= 0 {
+		host = host[:i] // IPv6 区域标识
+	}
+	host = strings.ToLower(host)
+	if host == "" {
+		return false
+	}
+	if net.ParseIP(host) != nil {
+		return true
+	}
+	if host == "localhost" || !strings.Contains(host, ".") {
+		return true
+	}
+	for _, suf := range setupHostSuffixes {
+		if strings.HasSuffix(host, suf) {
+			return true
+		}
+	}
+	if cfg != nil && cfg.Panel.HTTPS.Enabled {
+		if d, err := normalizePanelDomain(cfg.Panel.HTTPS.Domain); err == nil && d == host {
+			return true
+		}
+	}
+	return false
+}
+
 func (s *Server) handleInitSetup(c *gin.Context) {
+	// Host 检查排在限流之前：它不是"尝试"，不该消耗初始化名额。
+	if !setupHostAllowed(c.Request.Host, s.deps.Config.Snapshot()) {
+		s.deps.Log.Warn("已拒绝经域名访问的面板初始化请求（防 DNS 重绑定）",
+			"host", clipHost(c.Request.Host), "ip", c.ClientIP())
+		respondError(c, http.StatusForbidden,
+			"为防止恶意网页借你的浏览器抢先注册管理员，初始化只能用 IP 地址或局域网主机名打开面板来完成。"+
+				"请改用 http://<面板所在机器的 IP>:<端口> 打开一次；初始化完成后，用域名访问不受影响")
+		return
+	}
 	// 限流：面板暴露在网络中但尚未初始化时，防止被恶意抢注管理员账户。
 	if ok, retry := s.setupLimiter.Allowed(c.ClientIP()); !ok {
 		c.Header("Retry-After", strconv.Itoa(retry))
@@ -79,9 +141,9 @@ func (s *Server) handleInitSetup(c *gin.Context) {
 		respondError(c, http.StatusBadRequest, fmt.Sprintf("用户名最多 %d 个字节", maxLoginUserKeyLen))
 		return
 	}
-	if len(req.Password) < 6 {
+	if len(req.Password) < minPasswordLen {
 		s.setupLimiter.Fail(c.ClientIP())
-		respondError(c, http.StatusBadRequest, "密码至少 6 个字符")
+		respondError(c, http.StatusBadRequest, fmt.Sprintf("密码至少 %d 个字符", minPasswordLen))
 		return
 	}
 	// bcrypt 只取前 72 字节，超过就直接报错（golang.org/x/crypto/bcrypt 从 v0.?? 起
@@ -156,7 +218,7 @@ func (s *Server) handleLogin(c *gin.Context) {
 	}
 
 	ip := c.ClientIP()
-	ipKey := "ip:" + ip
+	ipKey := "ip:" + limitIP(ip)
 	// 用户名先夹长度，再拿去拼限流键与写日志——**只夹这两处，比对那一侧仍用原值**。
 	//
 	// 为什么必须夹：这个接口免鉴权，用户名整串由请求方决定（受全局 1 MiB 体积上限约束），
@@ -189,13 +251,23 @@ func (s *Server) handleLogin(c *gin.Context) {
 	//
 	// 除此之外它的判定严格弱于 ipKey：同一 IP 的失败 ipKey 全都算，它只算其中一个
 	// 账户名那一份，因此永远不会先于 ipKey 触发。别把它当成"按账户限流"来读。
-	userKey := "ip:" + ip + ":user:" + userForKey
+	userKey := "ip:" + limitIP(ip) + ":user:" + userForKey
 	// 两个键都要过：ipKey 挡同一来源的爆破（不分账户名），userKey 挡上面那一件事。
 	//
 	// 用 Acquire 而不是 Allowed：放行与记账之间隔着一次 bcrypt（约百毫秒），只问不占的话，
 	// 同一时刻打进来的一批请求全在第一条失败落账之前通过检查，「N 次失败即锁定」
 	// 约束不了一次并发突发——并发多少就能猜多少次。Acquire 把进行中的尝试也算进阈值，
 	// 占下的名额在下面每一条出口上都要还（Fail / Reset / Release）。
+	// 不分来源的兜底限速排在最前（审计 N-02，见 accountThrottle）。
+	// 近期成功登录过的来源与防火墙允许名单里的地址不受它约束（见 knownGoodSources）：
+	// 否则外面的人持续刷失败，就能让管理员自己也一直拿到 429。
+	if s.loginSourceTrusted(ip, ipKey, time.Now()) {
+		// 跳过全局闸；下面按来源的两道限流照常生效。
+	} else if ok, retry := s.accountGate.allow(time.Now()); !ok {
+		c.Header("Retry-After", strconv.Itoa(retry))
+		respondError(c, http.StatusTooManyRequests, "登录失败次数过多，已临时限速，请稍后再试")
+		return
+	}
 	if ok, retry := s.limiter.Acquire(ipKey); !ok {
 		c.Header("Retry-After", strconv.Itoa(retry))
 		respondError(c, http.StatusTooManyRequests, "登录尝试过于频繁，请稍后再试")
@@ -235,12 +307,15 @@ func (s *Server) handleLogin(c *gin.Context) {
 	if !userOK || !passOK {
 		s.limiter.Fail(ipKey)
 		s.limiter.Fail(userKey)
+		s.accountGate.fail(time.Now())
 		s.deps.Log.Warn("登录失败", "username", userForKey, "ip", ip)
 		respondError(c, http.StatusUnauthorized, "用户名或密码错误")
 		return
 	}
 	s.limiter.Reset(ipKey)
 	s.limiter.Reset(userKey)
+	s.accountGate.reset()
+	s.rememberLoginSource(c, ipKey)
 
 	ttl := time.Duration(cfg.Auth.SessionHours) * time.Hour
 	if ttl <= 0 {
@@ -267,6 +342,31 @@ func (s *Server) handleLogin(c *gin.Context) {
 }
 
 // handleLogout 显式退出：立即删除服务端会话并清除 Cookie。
+// loginSourceTrusted 这个来源能否跳过全局登录限速：近期在这台面板上成功登录过，
+// 或在入站防护的允许名单里（管理员明确声明信任的地址）。
+func (s *Server) loginSourceTrusted(ip, ipKey string, now time.Time) bool {
+	if s.knownGood.trusted(ipKey, now) {
+		return true
+	}
+	if s.firewall == nil {
+		return false
+	}
+	l := s.firewall.current()
+	parsed := net.ParseIP(ip)
+	return l.fw.Enabled && parsed != nil && l.allow.Match(parsed)
+}
+
+// rememberLoginSource 记下一次成功登录的来源。
+//
+// 经本机反向代理进来的请求不记：那时对端恒为回环地址，记下它等于让所有经代理进来的
+// 访客一起跳过全局限速（见 panelFirewall.warnLocalProxy）。
+func (s *Server) rememberLoginSource(c *gin.Context, ipKey string) {
+	if ip := net.ParseIP(c.ClientIP()); ip != nil && ip.IsLoopback() && hasProxyHeaders(c.Request) {
+		return
+	}
+	s.knownGood.remember(ipKey, time.Now())
+}
+
 func (s *Server) handleLogout(c *gin.Context) {
 	username, _ := c.Get("username")
 	if token := s.extractToken(c); token != "" {

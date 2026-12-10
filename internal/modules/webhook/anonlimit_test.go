@@ -258,6 +258,8 @@ func TestServeReceiverRejectionBurstThenThrottles(t *testing.T) {
 		rc.AuthType = "token"
 		rc.Token = "s3cret"
 	}))
+	// 这条测的是拒收的留痕配额，同一来源连续猜错的封禁（authban.go）另有测试。
+	h.m.authFails.off = true
 	const extra = 6
 	const total = rejectRecordBurst + extra
 
@@ -311,6 +313,7 @@ func TestServeReceiverRejectionQuotaPerReceiver(t *testing.T) {
 		WebhookReceivers: []config.WebhookReceiver{tokenRecv("r1", "hook"), tokenRecv("r2", "hook2")},
 		MessageTemplates: []config.MessageTemplate{okTpl()},
 	})
+	h.m.authFails.off = true // 同上：封禁另有测试
 
 	// r1 先把自己那份配额刷穿。
 	for i := 0; i < rejectRecordBurst+6; i++ {

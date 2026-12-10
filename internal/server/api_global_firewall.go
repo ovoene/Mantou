@@ -136,8 +136,14 @@ func (s *Server) handleUpdateGlobalFirewall(c *gin.Context) {
 		respondError(c, http.StatusInternalServerError, "保存配置失败")
 		return
 	}
+	// 关闭防护是在撤一道网络边界（审计 S-08）：单独记一条 Warn，带上操作者与来源，
+	// 事后按"谁在什么时候把防护关了"查得到；其余改动照旧 Info。
+	if cur.Enabled && !next.Enabled {
+		s.deps.Log.Warn("服务防护已被关闭", "operator", operator(c), "ip", c.ClientIP())
+	}
 	s.deps.Log.Info("服务防护配置已更新",
-		"enabled", next.Enabled, "level", next.Level, "autoBan", next.AutoBan)
+		"enabled", next.Enabled, "level", next.Level, "autoBan", next.AutoBan,
+		"operator", operator(c), "ip", c.ClientIP())
 	respondOK(c, firewallGlobalConfig(next))
 }
 

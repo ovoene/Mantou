@@ -49,6 +49,9 @@ type Module struct {
 	// （serve goroutine 退出时会 failed.Store(true)），存成定值就会一直显示保存那一刻的样子。
 	// healthy() 是一次原子读，放在读侧算没有代价。
 	live atomic.Pointer[[]*listenServer]
+	// panelSessionLive 判断一个 Cookie 值是不是本机面板的活会话，由面板注入
+	//（见 SetPanelSessionCheck）。原子指针：反代在各自的请求 goroutine 上读它。
+	panelSessionLive atomic.Pointer[func(token string) bool]
 	// webhookPeer 消息路由模块；与它共用端口时挂成一条域名路由（见 SetWebhookPeer）。
 	webhookPeer WebhookPeer
 	// closed 使 Close 幂等（见 Close 的说明）。同时保证 Close 之后不再有监听被拉起。
@@ -60,6 +63,10 @@ type Module struct {
 	// goroutine 上，而写它的是 Reload——那条路持 m.mu，钩子那侧不可能也去取这把锁
 	//（Reload 关监听时会占住它数秒，见 live 字段的说明）。
 	panelPort atomic.Int64
+
+	// dataDir 本进程的数据目录，供静态站点在运行期复核根目录（见 staticHandlerIn）。
+	// 启动时设置一次、之后只读；用原子指针免得与 Reload 构建处理器的协程竞争。
+	dataDir atomic.Pointer[string]
 
 	// 运行态统计：独立于 servers 的重建，跨 Reload 保留，避免每次改配置连接数清零。
 	statMu sync.Mutex
@@ -163,6 +170,17 @@ func groupSignature(g *wsGroup) string {
 }
 
 // New 创建 Web 服务模块。
+// SetDataDir 设置数据目录（静态站点运行期校验用）。应在首次 Reload 之前调用。
+func (m *Module) SetDataDir(dir string) { m.dataDir.Store(&dir) }
+
+// DataDir 返回 SetDataDir 设置的数据目录；未设置时为空串。
+func (m *Module) DataDir() string {
+	if p := m.dataDir.Load(); p != nil {
+		return *p
+	}
+	return ""
+}
+
 func New(log *logx.Logger) *Module {
 	m := &Module{
 		log:          log,
@@ -240,6 +258,27 @@ func (m *Module) SetWebhookPeer(p WebhookPeer) {
 	m.mu.Lock()
 	m.webhookPeer = p
 	m.mu.Unlock()
+}
+
+// SetPanelSessionCheck 注入"这个值是不是本机面板的活会话"的判断，供反代去掉面板 Cookie。
+// 由面板在 server.New 里调用；面板进程内重启时会用新的会话表再调一次。
+func (m *Module) SetPanelSessionCheck(fn func(token string) bool) {
+	if fn == nil {
+		m.panelSessionLive.Store(nil)
+		return
+	}
+	m.panelSessionLive.Store(&fn)
+}
+
+// panelSessionCheck 返回当前注入的判断；未注入（或 m 为 nil）时返回 nil，此时不删任何 Cookie。
+func (m *Module) panelSessionCheck() func(string) bool {
+	if m == nil {
+		return nil
+	}
+	if p := m.panelSessionLive.Load(); p != nil {
+		return *p
+	}
+	return nil
 }
 
 // SetGlobalFirewall 注入服务防护（连接层）。由 app 装配时调用一次。
@@ -602,3 +641,6 @@ func (m *Module) pruneConns(present map[string]bool) {
 		}
 	}
 }
+
+// PanelSessionCheckForTest 仅供其他包的测试检查注入结果。
+func (m *Module) PanelSessionCheckForTest() func(string) bool { return m.panelSessionCheck() }

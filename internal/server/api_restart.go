@@ -133,6 +133,8 @@ func (s *Server) handleRestartNow(c *gin.Context) {
 	s.restarting = true
 	s.restartMu.Unlock()
 
+	// 审计 S-08：立即重启会中断所有在线连接，记一条带操作者与来源的 Warn。
+	s.deps.Log.Warn("管理员请求立即重启进程", "operator", operator(c), "ip", c.ClientIP())
 	respondOK(c, gin.H{"ok": true, "restarting": true})
 
 	// 延时是为了让上面这个响应先发出去——进程一换，连接就断了，

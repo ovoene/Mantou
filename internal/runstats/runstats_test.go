@@ -439,3 +439,17 @@ func TestConcurrentWritesKeepCount(t *testing.T) {
 		}
 	}
 }
+
+// 审计 L-06：按类别删除，不误删同 ID 的其他类统计。
+func TestForgetByKind(t *testing.T) {
+	s := New()
+	s.Received("x", 1, "ok")
+	s.Sent("x", 1, "ok", true)
+	s.ForgetRecv("x")
+	if s.Recv("x").Received != 0 {
+		t.Fatal("接收统计应已删除")
+	}
+	if s.Send("x").Sent == 0 {
+		t.Fatal("同 ID 的发送统计不该被连带删除")
+	}
+}

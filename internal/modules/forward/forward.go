@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -28,6 +29,16 @@ const (
 	// maxConnsPerRunner 单个监听端口允许的最大并发 TCP 连接数 / UDP 活跃会话数，
 	// 防止单条规则被海量连接拖垮内存与文件描述符；达到上限后新连接被直接拒绝。
 	maxConnsPerRunner = 1024
+	// maxConnsPerSource 同一来源 IP 在单条规则上最多占用的并发 TCP 连接 / UDP 会话数（审计 N-03）。
+	//
+	// 只有每端口上限时，一个匿名来源开满 1024 条空闲连接（对端协议栈会自动应答 keepalive）
+	// 就能长期独占这条规则，其他所有人都连不进来。按来源再分一层，让单个来源最多占八分之一；
+	// 128 对一个办公室的 NAT 出口也绰绰有余。
+	maxConnsPerSource = 128
+	// udpResolveTTL UDP 目标地址解析结果的缓存时长（审计 N-03）。
+	// 新会话建立在单协程的收包循环里，目标填域名时每建一条会话都解析一次 DNS，
+	// 慢解析会把整条收包循环卡住；缓存之后最多每 30 秒解析一次。
+	udpResolveTTL = 30 * time.Second
 	// maxConnsTotal 本模块**所有规则合计**的活跃连接上限（TCP 连接 + UDP 会话同池）。
 	//
 	// 光有 maxConnsPerRunner 是不够的：它守的是"每个监听端口"，而一条规则可以写
@@ -66,6 +77,8 @@ type Module struct {
 	log     *logx.Logger
 	cfgMgr  ConfigWriter
 	runners map[string]*runner // key = rule.ID
+	// panelPort 面板自己的管理端口，每次 Reload 刷新，供 TCP 拨号闸读取（见 runner.dialControl）。
+	panelPort atomic.Int64
 	// conns 所有规则共用的活跃连接总闸（见 maxConnsTotal）。
 	// 挂在 Module 而不是包级变量：包级的那份会被同一个进程里的多个 Module 共用，
 	// 测试之间互相污染，而这里恰恰要测"名额有没有还回来"。
@@ -111,6 +124,7 @@ func (m *Module) Name() string { return "forward" }
 // 各端口的启动错误按父规则 ID 聚合后回写到规则 LastError。
 func (m *Module) Reload(cfg *config.Config) error {
 	m.mu.Lock()
+	m.panelPort.Store(int64(cfg.Panel.Port))
 
 	// 启动错误按父规则聚合，最后回写到规则 LastError。
 	// 在展开之前就声明：监听端口或目标撞上面板端口的运行项在展开阶段就被剔掉，那也是要让用户看见的错误。
@@ -187,6 +201,7 @@ func (m *Module) Reload(cfg *config.Config) error {
 			toStop = append(toStop, existing)
 		}
 		run := newRunner(er.rule, m.log, &m.conns)
+		run.panelPort = &m.panelPort
 		if err := run.start(); err != nil {
 			m.log.Error("端口转发启动失败", "rule", er.rule.Name, "listen", er.rule.ListenPort, "err", err.Error())
 			errsByRule[er.parentID] = append(errsByRule[er.parentID], fmt.Sprintf("端口 %d：%s", er.rule.ListenPort, err.Error()))
@@ -349,6 +364,8 @@ type runner struct {
 	log       *logx.Logger
 	// conns 模块级的连接总闸，所有 runner 共用一个（见 maxConnsTotal）。
 	conns *connGate
+	// panelPort 指向 Module.panelPort；nil（单测里直接 newRunner）表示不做面板端口拨号检查。
+	panelPort *atomic.Int64
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -366,6 +383,118 @@ type runner struct {
 	capWarned      atomic.Bool  // 是否已就并发达上限告警过一次（避免刷屏）
 	totalWarned    atomic.Bool  // 是否已就模块级连接总数达上限告警过一次
 	acceptWarned   atomic.Bool  // 是否已就 Accept 暂时失败（退避重试）告警过一次
+	sourceWarned   atomic.Bool  // 是否已就单一来源达上限告警过一次
+
+	// perSource 每个来源 IP 当前占用的连接/会话数（见 maxConnsPerSource）。
+	perSource sourceCounter
+
+	// udpTargetMu / udpTarget / udpTargetAt 缓存 UDP 目标地址的解析结果（见 udpResolveTTL）。
+	udpTargetMu sync.Mutex
+	udpTarget   *net.UDPAddr
+	udpTargetAt time.Time
+}
+
+// sourceCounter 按来源 IP 计数。零值可用。
+type sourceCounter struct {
+	mu sync.Mutex
+	m  map[string]int
+}
+
+// inc 计数加一并返回加后的值。
+func (c *sourceCounter) inc(ip string) int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.m == nil {
+		c.m = make(map[string]int)
+	}
+	c.m[ip]++
+	return c.m[ip]
+}
+
+// dec 计数减一，归零即删键。
+func (c *sourceCounter) dec(ip string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if n := c.m[ip] - 1; n > 0 {
+		c.m[ip] = n
+	} else {
+		delete(c.m, ip)
+	}
+}
+
+// sourceIP 取地址里的主机部分作为来源键。
+func sourceIP(addr string) string {
+	if host, _, err := net.SplitHostPort(addr); err == nil {
+		return host
+	}
+	return addr
+}
+
+// logSourceCapReached 单一来源达上限：首次 WARN，其后 DEBUG。
+func (r *runner) logSourceCapReached(proto, remote string) {
+	if r.sourceWarned.CompareAndSwap(false, true) {
+		r.log.Warn("同一来源的转发并发已达上限，暂时拒绝该来源的新连接", "rule", r.rule.Name,
+			"remote", remote, "proto", proto, "limit", maxConnsPerSource)
+		return
+	}
+	r.log.Debug("同一来源的转发并发已达上限", "rule", r.rule.Name, "remote", remote, "proto", proto)
+}
+
+// resolveUDPTarget 返回 UDP 目标地址，解析结果缓存 udpResolveTTL。
+// 解析失败而手上有旧结果时继续用旧的：DNS 一时抖动不该让新会话全部建不起来。
+func (r *runner) resolveUDPTarget() (*net.UDPAddr, error) {
+	r.udpTargetMu.Lock()
+	defer r.udpTargetMu.Unlock()
+	if r.udpTarget != nil && time.Since(r.udpTargetAt) < udpResolveTTL {
+		return r.udpTarget, nil
+	}
+	ctx, cancel := context.WithTimeout(r.ctx, 3*time.Second)
+	defer cancel()
+	ips, err := net.DefaultResolver.LookupNetIP(ctx, "ip", r.rule.TargetHost)
+	if err != nil || len(ips) == 0 {
+		if r.udpTarget != nil {
+			return r.udpTarget, nil
+		}
+		if err == nil {
+			err = fmt.Errorf("目标 %s 没有解析出地址", r.rule.TargetHost)
+		}
+		return nil, err
+	}
+	r.udpTarget = &net.UDPAddr{IP: net.IP(ips[0].Unmap().AsSlice()), Port: r.rule.TargetPort}
+	r.udpTargetAt = time.Now()
+	return r.udpTarget, nil
+}
+
+// ErrPanelPortTarget 转发目标在拨号时解析到了本机的面板管理端口。
+var ErrPanelPortTarget = errors.New("已拦截指向本机面板管理端口的转发连接")
+
+// dialControl 是 TCP 拨号闸：目标**解析后**落在本机地址的面板端口上就拒绝连接。
+//
+// Reload 与保存接口里那两道检查只认得字面上的 IP 和 localhost；目标填一个解析到本机的
+// 域名（127.0.0.1.nip.io、本机的 DDNS 域名、hosts 里的别名）就从旁边绕过去了。
+// 而绕过的后果与那两道要挡的完全一样：面板收到的每个连接对端都是本机地址，入站防护
+// （仅局域网 / 拒绝名单 / 自动封禁）、登录限流的分桶和审计日志里的来源同时失效。
+// 所以最后一道放在连接真正建立的那一刻，看的是 DNS 解析之后的 IP——与 Web 服务的
+// dialGuard 同一个做法。UDP 不需要：面板只走 TCP。
+func (r *runner) dialControl(_, address string, _ syscall.RawConn) error {
+	if r.panelPort == nil {
+		return nil
+	}
+	panel := int(r.panelPort.Load())
+	if panel <= 0 {
+		return nil
+	}
+	host, portStr, err := net.SplitHostPort(address)
+	if err != nil {
+		return nil
+	}
+	if port, err := strconv.Atoi(portStr); err != nil || port != panel {
+		return nil
+	}
+	if !ipx.IsLocalHost(host) {
+		return nil
+	}
+	return fmt.Errorf("%w：目标 %s 解析到 %s（面板端口 %d）", ErrPanelPortTarget, r.rule.TargetHost, address, panel)
 }
 
 func newRunner(rule config.ForwardRule, log *logx.Logger, conns *connGate) *runner {
@@ -511,23 +640,33 @@ func (r *runner) acceptTCP(ln net.Listener) {
 			return
 		}
 		delay = 0 // 接住一条就说明缓过来了，下次再遇到从最小退避重新开始
+		// 单一来源的上限最先判（审计 N-03）：被它挡下的连接不该先去占用另外两道闸的名额。
+		src := sourceIP(conn.RemoteAddr().String())
+		if r.perSource.inc(src) > maxConnsPerSource {
+			r.perSource.dec(src)
+			_ = conn.Close()
+			r.logSourceCapReached("tcp", conn.RemoteAddr().String())
+			continue
+		}
 		// 并发上限：超过则立即关闭本次连接并跳过，避免连接无限堆积。
 		// 两道闸：本端口的（maxConnsPerRunner）与全部规则合计的（maxConnsTotal）。
 		// 先判本端口的——它是本地计数，且"某条规则自己太忙"是更常见的情形。
 		if r.activeConns.Add(1) > maxConnsPerRunner {
 			r.activeConns.Add(-1)
+			r.perSource.dec(src)
 			_ = conn.Close()
 			r.logCapReached("tcp", conn.RemoteAddr().String())
 			continue
 		}
 		if !r.conns.enter() {
 			r.activeConns.Add(-1) // 上一道闸已经加过了，这里要一并退回去
+			r.perSource.dec(src)
 			_ = conn.Close()
 			r.logTotalCapReached("tcp", conn.RemoteAddr().String())
 			continue
 		}
 		r.wg.Add(1)
-		go r.handleTCP(conn)
+		go r.handleTCP(conn, src)
 	}
 }
 
@@ -569,14 +708,16 @@ func (r *runner) logAcceptRetry(err error, delay time.Duration) {
 		"err", err.Error(), "retryMs", delay.Milliseconds())
 }
 
-func (r *runner) handleTCP(client net.Conn) {
+func (r *runner) handleTCP(client net.Conn, src string) {
 	defer r.wg.Done()
+	defer r.perSource.dec(src)
 	defer r.activeConns.Add(-1)
 	defer r.conns.leave()
 	defer client.Close()
 
 	started := time.Now()
-	upstream, err := net.DialTimeout("tcp", r.targetAddr(), dialTimeout)
+	dialer := net.Dialer{Timeout: dialTimeout, Control: r.dialControl}
+	upstream, err := dialer.Dial("tcp", r.targetAddr())
 	if err != nil {
 		r.log.Warn("转发连接失败", "rule", r.rule.Name, "remote", client.RemoteAddr().String(), "target", r.targetAddr(), "err", err.Error())
 		// 这条连接已经注定失败了。如果对面是浏览器发来的网页请求，回一页统一样式的
@@ -665,6 +806,7 @@ func (r *runner) serveUDP(conn *net.UDPConn) {
 		_ = s.upstream.Close()
 		delete(sessions, key)
 		r.conns.leave()
+		r.perSource.dec(sourceIP(key))
 	}
 	drop := func(key string, only *net.UDPConn) {
 		smu.Lock()
@@ -737,23 +879,34 @@ func (r *runner) serveUDP(conn *net.UDPConn) {
 				r.logCapReached("udp", key)
 				continue
 			}
+			// 单一来源的会话数（审计 N-03）：换源端口就能无限开会话，按 IP 再分一层。
+			src := sourceIP(key)
+			if r.perSource.inc(src) > maxConnsPerSource {
+				r.perSource.dec(src)
+				smu.Unlock()
+				r.logSourceCapReached("udp", key)
+				continue
+			}
 			if !r.conns.enter() {
+				r.perSource.dec(src)
 				smu.Unlock()
 				r.logTotalCapReached("udp", key)
 				continue
 			}
-			up, derr := net.DialTimeout("udp", r.targetAddr(), dialTimeout)
+			// 目标地址用缓存的解析结果拨号（审计 N-03）：DialUDP 对 IP 地址不做 DNS、也不发包；
+			// 目标填域名时，收包循环里的 DNS 解析从"每建一条会话一次"降为"最多 30 秒一次、
+			// 单次最长 3 秒"，不再能被一串新源端口反复卡住。
+			raddr, rerr := r.resolveUDPTarget()
+			var udpUp *net.UDPConn
+			derr := rerr
+			if derr == nil {
+				udpUp, derr = net.DialUDP("udp", nil, raddr)
+			}
 			if derr != nil {
 				r.conns.leave() // 名额已经占了，会话没建起来，就在这里还掉
+				r.perSource.dec(src)
 				smu.Unlock()
 				r.log.Warn("转发连接失败", "rule", r.rule.Name, "remote", key, "target", r.targetAddr(), "proto", "udp", "err", derr.Error())
-				continue
-			}
-			udpUp, ok := up.(*net.UDPConn)
-			if !ok {
-				_ = up.Close()
-				r.conns.leave()
-				smu.Unlock()
 				continue
 			}
 			s = &udpSession{upstream: udpUp}

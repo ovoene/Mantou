@@ -20,7 +20,14 @@ import { fmtTime, fmtTimeMs, fmtBytes } from '@/composables/useResource'
 import { useCloseOnLeave } from '@/composables/useCloseOnLeave'
 import { useNarrow } from '@/composables/useNarrow'
 import { useAppearanceStore, applyAppearance } from '@/stores/appearance'
-import { defaultAppearance, cloneAppearance, type Appearance } from '@/stores/appearanceTypes'
+import {
+  defaultAppearance,
+  cloneAppearance,
+  applyPreset,
+  APPEARANCE_PRESETS,
+  type Appearance,
+  type AppearancePreset,
+} from '@/stores/appearanceTypes'
 import { useAuthStore } from '@/stores/auth'
 import { useRouter } from 'vue-router'
 import { setLocale, currentLocale } from '@/i18n'
@@ -751,6 +758,20 @@ const bgFollowTheme = computed({
   },
 })
 
+// 配色预设：点一下就把主题色、背景、卡片圆角与不透明度换成那一套（仍要点「保存」才生效）。
+// 当前选中的是哪一套，按背景渐变与主色一起判断：用户在预设基础上改过颜色，就不再高亮。
+const activePreset = computed(() =>
+  APPEARANCE_PRESETS.find(
+    (p) =>
+      local.background.type === 'gradient' &&
+      local.background.value === p.gradient &&
+      local.colors.primary.toLowerCase() === p.colors.primary,
+  )?.key,
+)
+function pickPreset(p: AppearancePreset) {
+  applyPreset(local, p)
+}
+
 // 任意改动都实时写入 :root，达成所见即所得的预览。
 // restoring 期间跳过：还原函数自己已经同步写过一次 :root，不必等下一拍再写一遍
 // （写 :root 会让整篇文档的样式失效重算，能省的就省）。
@@ -788,11 +809,8 @@ async function deleteBg() {
   }
   try {
     await api.del('/settings/background')
-    // 同步本地预览：重置为默认渐变背景。
-    local.background.type = 'gradient'
-    local.background.value = 'linear-gradient(135deg,#e6efff 0%,#f3f0ff 100%)'
-    local.background.blur = 0
-    local.background.overlayOpacity = 0.15
+    // 同步本地预览：重置为默认背景（与服务端 handleDeleteBackground 写入的一致）。
+    local.background = { ...defaultAppearance().background }
     await saveAppearance()
     ElMessage.success(t('settings.deleteBgOk'))
   } catch (e: any) {
@@ -1112,6 +1130,8 @@ async function doImport(file: File, account: string, password: string) {
     const res = (resp.data && resp.data.data) || resp.data
     ElMessage.success(t('msg.configImported'))
     if (res?.restartRequired) ElMessage.warning(t('msg.restartRequired'))
+    // 后端给出的附加提示（如：不安全的静态站点根目录已被禁用），原样展示、停留久一点。
+    if (res?.warning) ElMessage.warning({ message: String(res.warning), duration: 10000 })
     if (res?.credentialsChanged) {
       // 备份里的管理员账户已经生效，当前会话已被作废（见 handleImportConfig）。
       // 这时不再去拉设置——那一步会 401 把人直接弹回登录页，连提示都来不及看见。
@@ -1147,7 +1167,7 @@ async function submitAccount() {
     ElMessage.warning(t('account.nothingToChange'))
     return
   }
-  if (changePass && acct.neo.length < 6) {
+  if (changePass && acct.neo.length < 8) {
     ElMessage.warning(t('setup.hintPass'))
     return
   }
@@ -1250,6 +1270,26 @@ useCloseOnLeave(exportVisible)
                   <el-radio-button value="dark">{{ t('settings.dark') }}</el-radio-button>
                   <el-radio-button value="auto">{{ t('settings.auto') }}</el-radio-button>
                 </el-radio-group>
+              </el-form-item>
+
+              <el-form-item :label="t('settings.presets')">
+                <div class="preset-row">
+                  <button
+                    v-for="p in APPEARANCE_PRESETS"
+                    :key="p.key"
+                    type="button"
+                    class="preset"
+                    :class="{ active: activePreset === p.key }"
+                    :aria-pressed="activePreset === p.key"
+                    @click="pickPreset(p)"
+                  >
+                    <span class="preset-swatch" :style="{ backgroundImage: p.gradient }">
+                      <i :style="{ background: p.colors.primary }"></i>
+                      <i :style="{ background: p.colors.accent }"></i>
+                    </span>
+                    <span class="preset-name">{{ t('settings.preset_' + p.key) }}</span>
+                  </button>
+                </div>
               </el-form-item>
 
               <el-form-item :label="t('settings.colors')">
@@ -2053,6 +2093,56 @@ useCloseOnLeave(exportVisible)
 </template>
 
 <style scoped>
+.preset-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+.preset {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  padding: 6px;
+  border: 1px solid var(--mt-card-border);
+  border-radius: 12px;
+  background: transparent;
+  color: var(--mt-text-soft);
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+  transition: border-color 0.16s, box-shadow 0.16s;
+}
+.preset:hover {
+  border-color: color-mix(in srgb, var(--mt-primary) 45%, transparent);
+}
+.preset.active {
+  border-color: var(--mt-primary);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--mt-primary) 22%, transparent);
+  color: var(--mt-text);
+}
+.preset-swatch {
+  position: relative;
+  display: block;
+  width: 72px;
+  height: 44px;
+  border-radius: 8px;
+  background-size: cover;
+}
+.preset-swatch i {
+  position: absolute;
+  bottom: 6px;
+  width: 12px;
+  height: 12px;
+  border-radius: 50%;
+  border: 2px solid #fff;
+}
+.preset-swatch i:first-child {
+  left: 8px;
+}
+.preset-swatch i:last-child {
+  left: 22px;
+}
 .color-row {
   display: flex;
   gap: 24px;

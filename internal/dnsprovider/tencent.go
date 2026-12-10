@@ -13,6 +13,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"mantou/internal/netguard"
 )
 
 // tencentProvider 通过腾讯云 DNSPod（TC3-HMAC-SHA256 签名）管理解析记录。
@@ -199,7 +201,7 @@ func (p *tencentProvider) call(ctx context.Context, secrets map[string]string, a
 
 	resp, err := client.Do(httpReq)
 	if err != nil {
-		return err
+		return netguard.RedactURLError(err)
 	}
 	defer resp.Body.Close()
 	data, _ := io.ReadAll(io.LimitReader(resp.Body, 256*1024))

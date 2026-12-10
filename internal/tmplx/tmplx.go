@@ -24,6 +24,7 @@ import (
 	"strconv"
 	"strings"
 	"text/template"
+	"text/template/parse"
 	"time"
 
 	"mantou/internal/strutil"
@@ -61,9 +62,92 @@ const noValue = "<no value>"
 // 调用方拿到它时 text 仍是**已截断的可用内容**：宁可发一条被截断的告警，也不要什么都不发。
 var ErrTooLarge = errors.New("渲染结果超出长度上限")
 
+// MaxRangeSteps 单次渲染里所有 {{range}} 循环体合计最多执行多少次。
+//
+// 输出上限（MaxRenderBytes）管不住"几乎不输出"的模板：
+// {{range $a := .list}}{{range $b := $.list}}{{if eq $a $b}}…{{end}}{{end}}{{end}}
+// 对一份 4000 个元素的数组（JSON 才 16 KB）就是 1600 万次迭代、单核约 30 秒，
+// 而一次也不调用 Write——写入器那道闸根本没机会响。入站路径可以不鉴权、不限流，
+// 于是这就是一条匿名可达的 CPU 耗尽路径（审计 R-01）。
+//
+// text/template 没有取消机制，只有"模板函数返回 error"能让 Execute 立刻停下，
+// 所以 Compile 在每个 range 循环体开头注入一次 stepFunc 调用，Render 给每次执行
+// 绑定一个独立的计数器，超出预算就返回 errStepBudget 中止。
+//
+// 10 万次：一条正常告警里的列表是几十到几百行，嵌套两层也远到不了；
+// 而 10 万次空转只是几十到一两百毫秒量级，64 路并发同时撞上限仍然可控。
+const MaxRangeSteps = 100_000
+
+// stepFunc 是注入到 range 循环体里的计步函数名。名字刻意取得不像用户会写的函数；
+// 用户模板里即便直接调用它也无害：输出为空，执行期只是多计一步。
+const stepFunc = "__mantouRangeStep"
+
+// errStepBudget 循环次数超出 MaxRangeSteps；errOutputCap 输出写满 MaxRenderBytes。
+// 两者都只在包内用来中止 Execute，对外统一折成 ErrTooLarge（文本仍可用、带截断标记）。
+var (
+	errStepBudget = errors.New("模板循环次数超出上限")
+	errOutputCap  = errors.New("渲染输出已写满上限")
+)
+
+// noopStep 是编译期占位：解析时函数名必须已登记，真正的计数器在 Render 里按次绑定。
+func noopStep() (string, error) { return "", nil }
+
 // Compile 解析一个模板。name 只用于错误信息定位。
 func Compile(name, text string) (*template.Template, error) {
-	return template.New(name).Funcs(funcMap).Option("missingkey=default").Parse(text)
+	t, err := template.New(name).Funcs(funcMap).Funcs(template.FuncMap{stepFunc: noopStep}).
+		Option("missingkey=default").Parse(text)
+	if err != nil {
+		return nil, err
+	}
+	if err := instrumentRanges(t); err != nil {
+		return nil, err
+	}
+	return t, nil
+}
+
+// instrumentRanges 在 t（以及它 define 出来的全部子模板）的每个 range 循环体开头
+// 插入一次 {{__mantouRangeStep}}。
+//
+// 插入的结点取自单独解析的一小段模板，而不是手工拼 parse 结点：
+// 结点里有未导出的字段（所属的 Tree），手拼的结点在报错定位时会缺上下文。
+// 同一个结点被多处共享是安全的——执行期不修改语法树。
+func instrumentRanges(t *template.Template) error {
+	tick, err := template.New("step").Funcs(template.FuncMap{stepFunc: noopStep}).Parse("{{" + stepFunc + "}}")
+	if err != nil {
+		return err
+	}
+	stepNode := tick.Tree.Root.Nodes[0]
+	for _, sub := range t.Templates() {
+		if sub.Tree != nil && sub.Tree.Root != nil {
+			injectStep(sub.Tree.Root, stepNode)
+		}
+	}
+	return nil
+}
+
+// injectStep 递归找出 range 结点，在其循环体开头插入 step。
+func injectStep(n parse.Node, step parse.Node) {
+	switch x := n.(type) {
+	case *parse.ListNode:
+		if x == nil {
+			return
+		}
+		for _, c := range x.Nodes {
+			injectStep(c, step)
+		}
+	case *parse.RangeNode:
+		injectStep(x.List, step)
+		injectStep(x.ElseList, step)
+		if x.List != nil {
+			x.List.Nodes = append([]parse.Node{step}, x.List.Nodes...)
+		}
+	case *parse.IfNode:
+		injectStep(x.List, step)
+		injectStep(x.ElseList, step)
+	case *parse.WithNode:
+		injectStep(x.List, step)
+		injectStep(x.ElseList, step)
+	}
 }
 
 // DecodeJSON 是把入站载荷变成模板数据的**唯一**正确入口。
@@ -128,9 +212,23 @@ func Render(t *template.Template, data any) (text string, missing int, err error
 	if t == nil {
 		return "", 0, errors.New("模板未编译")
 	}
+	// 每次执行用一份克隆绑定自己的计数器：模板是编译一次、多协程并发执行的，
+	// 计数器挂在共享模板上就会串台。Clone 只复制名字空间与函数表，语法树共享，代价很小。
+	run, cerr := t.Clone()
+	if cerr != nil {
+		return "", 0, cerr
+	}
+	steps := 0
+	run.Funcs(template.FuncMap{stepFunc: func() (string, error) {
+		steps++
+		if steps > MaxRangeSteps {
+			return "", errStepBudget
+		}
+		return "", nil
+	}})
 	var sb strings.Builder
 	w := &capWriter{sb: &sb, limit: MaxRenderBytes}
-	execErr := t.Execute(w, data)
+	execErr := run.Execute(w, data)
 	out := sb.String()
 	// 先数再抹：计数要在截断之后的实际输出上做也无妨——它只是给用户的提示强度，
 	// 而截断本身已经是一条更醒目的提示。
@@ -141,6 +239,8 @@ func Render(t *template.Template, data any) (text string, missing int, err error
 	switch {
 	case w.truncated:
 		return out + "\n…（内容过长已截断）", missing, ErrTooLarge
+	case errors.Is(execErr, errStepBudget):
+		return out + "\n…（模板循环次数过多，已中止）", missing, ErrTooLarge
 	case execErr != nil:
 		return out, missing, execErr
 	}
@@ -156,9 +256,13 @@ func RenderText(name, tmpl string, data any) (string, int, error) {
 	return Render(t, data)
 }
 
-// capWriter 是带上限的写入器：写满 limit 之后丢弃其余内容并置 truncated。
-// 刻意**不**返回错误来中断 Execute——range 到一半被打断会留下半句话，
-// 让它继续跑完再统一加截断标记，输出更像"一条被截短的消息"而不是"坏了的消息"。
+// capWriter 是带上限的写入器：写满 limit 之后置 truncated 并返回 errOutputCap，
+// 让 Execute 立刻停下。
+//
+// 早先的版本刻意不返回错误、让模板"跑完再统一加截断标记"，理由是 range 被打断会留下
+// 半句话。但输出既然已经写满，后面的内容一个字都留不下，继续跑只剩空转与分配：
+// 循环里每次 toJSON 都整段序列化一遍再被丢弃，这正是审计 R-01 的放大来源。
+// 被截断的消息本来就带"已截断"标记，半句话的观感代价远小于把 CPU 让给失控的模板。
 type capWriter struct {
 	sb        *strings.Builder
 	limit     int
@@ -167,20 +271,20 @@ type capWriter struct {
 
 func (w *capWriter) Write(p []byte) (int, error) {
 	if w.truncated {
-		return len(p), nil
+		return 0, errOutputCap
 	}
 	room := w.limit - w.sb.Len()
-	if room <= 0 {
-		w.truncated = true
+	if len(p) <= room {
+		w.sb.Write(p)
 		return len(p), nil
 	}
-	if len(p) > room {
+	if room > 0 {
 		w.sb.Write(p[:room])
-		w.truncated = true
-		return len(p), nil
+	} else {
+		room = 0
 	}
-	w.sb.Write(p)
-	return len(p), nil
+	w.truncated = true
+	return room, errOutputCap
 }
 
 // funcMap 是模板里可用的全部函数。

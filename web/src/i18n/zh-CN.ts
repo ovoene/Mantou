@@ -98,10 +98,13 @@ export default {
     password: '登录密码',
     confirmPassword: '确认密码',
     hintUser: '至少 3 个字符',
-    hintPass: '至少 6 个字符',
+    hintPass: '至少 8 个字符',
     mismatch: '两次输入的密码不一致',
     submit: '创建并进入',
     done: '初始化完成',
+    hostWarnTitle: '请用 IP 地址完成初始化',
+    hostWarn:
+      '你现在是用域名 {host} 打开的面板。为防止恶意网页借你的浏览器抢先注册管理员，初始化只接受 IP 地址或局域网主机名（如 nas、nas.local）。请改用 http://<面板所在机器的 IP>:<端口> 打开一次；初始化完成后用域名访问不受影响。',
   },
   overview: {
     title: '总览',
@@ -676,6 +679,11 @@ export default {
     preview: '实时预览',
     previewText: '这是一段示例文字，用于预览当前外观效果。',
     resetAppearance: '恢复默认外观',
+    presets: '配色预设',
+    preset_cloud: '云雾灰',
+    preset_peach: '蜜桃汽水',
+    preset_mint: '薄荷苏打',
+    preset_macaron: '梦幻马卡龙',
     // 账户
     changePassword: '修改账户和密码',
     accountUsername: '登录用户名',

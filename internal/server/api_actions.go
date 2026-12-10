@@ -382,7 +382,15 @@ func (s *Server) handleToggleCert(c *gin.Context) {
 			return
 		}
 	}
+	// 写锁里再判一次占用（审计 R-02）：锁外判完到这里之间，别的请求可能刚把它绑上。
+	var inUse []string
 	if err := s.deps.Config.Update(func(c *config.Config) {
+		if !req.Enabled {
+			if used, mods := certInUse(c, id); used {
+				inUse = mods
+				return
+			}
+		}
 		for i := range c.Certs {
 			if c.Certs[i].ID == id {
 				c.Certs[i].Enabled = req.Enabled
@@ -391,6 +399,10 @@ func (s *Server) handleToggleCert(c *gin.Context) {
 		}
 	}); err != nil {
 		respondError(c, http.StatusInternalServerError, "保存失败")
+		return
+	}
+	if inUse != nil {
+		respondError(c, http.StatusConflict, fmt.Sprintf("该证书正被以下模块使用：%s，无法禁用", strings.Join(inUse, "、")))
 		return
 	}
 	s.afterChange()

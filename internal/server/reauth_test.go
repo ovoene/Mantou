@@ -159,7 +159,7 @@ func reauthImportBody(t *testing.T, authAccount, authPassword string) (string, s
 // reauthRoute 是「已登录后再验一次当前密码」的一条路。
 // send 发一次注定失败的请求，wantFail 是它没被锁时该给的状态码。
 //
-// 这几条路的失败码刻意不统一（改账户 401、其余 403），这里如实抄下来：
+// 这几条路的失败码现已统一为 403（改账户原先是 401，会让前端直接登出，见审计 L-05）：
 // 加计数这件事不许顺手改动任何一处原有的状态码与文案，那会牵动前端拦截器的行为。
 type reauthRoute struct {
 	name     string
@@ -180,7 +180,7 @@ func reauthRoutes() []reauthRoute {
 			return callWithSession(t, s.handleExportConfig, "/api/settings/export", "application/json",
 				`{"account":"不是这台面板的账户","password":"随便"}`, token)
 		}},
-		{name: "改账户", wantFail: http.StatusUnauthorized, send: func(t *testing.T, s *Server, token string) *httptest.ResponseRecorder {
+		{name: "改账户", wantFail: http.StatusForbidden, send: func(t *testing.T, s *Server, token string) *httptest.ResponseRecorder {
 			return callWithSession(t, s.handleChangeAccount, "/api/auth/account", "application/json",
 				`{"oldPassword":"不是当前密码","newPassword":"新密码-够长了"}`, token)
 		}},

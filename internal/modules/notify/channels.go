@@ -87,18 +87,17 @@ func (m *Module) sendDingTalk(ctx context.Context, t *task) (string, error) {
 		return "", err
 	}
 
-	content := strutil.Truncate(t.req.Message, dingMaxBytes, "…（已截断）")
 	// 钉钉的 @ 只有在正文里出现 @手机号 时才会真正生效（text 与 markdown 都是如此），
 	// 光填 at.atMobiles 是不会亮起来的。所以这里把手机号补进正文——
 	// 否则界面上那个勾选框看起来生效了，实际什么都没发生，这是最坏的一种表现。
-	if len(cfg.AtMobiles) > 0 {
-		var sb strings.Builder
-		for _, mobile := range cfg.AtMobiles {
-			sb.WriteString(" @")
-			sb.WriteString(mobile)
-		}
-		content += sb.String()
+	//
+	// 先算出 @ 段再截正文（审计 L-02）：上限是整段 content 的，@ 段与截断标记都要算在里面。
+	var mentions strings.Builder
+	for _, mobile := range cfg.AtMobiles {
+		mentions.WriteString(" @")
+		mentions.WriteString(mobile)
 	}
+	content := strutil.FitBytes(t.req.Message, dingMaxBytes-mentions.Len(), "…（已截断）") + mentions.String()
 
 	at := map[string]any{"isAtAll": cfg.AtAll}
 	if len(cfg.AtMobiles) > 0 {
@@ -172,10 +171,10 @@ func (m *Module) sendWeCom(ctx context.Context, t *task) (string, error) {
 		// 界面上会就此给出提示（需要 @ 就用纯文本格式）。
 		payload = map[string]any{
 			"msgtype":  "markdown",
-			"markdown": map[string]any{"content": strutil.Truncate(t.req.Message, wecomMarkdownMaxByte, "…（已截断）")},
+			"markdown": map[string]any{"content": strutil.FitBytes(t.req.Message, wecomMarkdownMaxByte, "…（已截断）")},
 		}
 	} else {
-		text := map[string]any{"content": strutil.Truncate(t.req.Message, wecomTextMaxBytes, "…（已截断）")}
+		text := map[string]any{"content": strutil.FitBytes(t.req.Message, wecomTextMaxBytes, "…（已截断）")}
 		mentions := append([]string(nil), cfg.AtMobiles...)
 		if cfg.AtAll {
 			// 企业微信用 mentioned_mobile_list 里的 "@all" 表示 @全体成员。
@@ -387,7 +386,8 @@ func (m *Module) request(ctx context.Context, t *task, method, endpoint, content
 		if ctx.Err() == context.DeadlineExceeded {
 			return "", fmt.Errorf("投递超时（%s）", timeoutOf(t.target.cfg))
 		}
-		return "", err
+		// 地址里常常就是凭据（access_token、key、设备键），见 netguard.RedactURLError。
+		return "", netguard.RedactURLError(err)
 	}
 	defer resp.Body.Close()
 

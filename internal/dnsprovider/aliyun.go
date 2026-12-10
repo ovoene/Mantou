@@ -16,6 +16,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"mantou/internal/netguard"
 )
 
 // aliyunProvider 通过阿里云云解析 Alidns（RPC 风格 + HMAC-SHA1 签名）管理解析记录。
@@ -167,7 +169,7 @@ func (p *aliyunProvider) call(ctx context.Context, secrets, params map[string]st
 	httpReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	resp, err := client.Do(httpReq)
 	if err != nil {
-		return err
+		return netguard.RedactURLError(err) // 查询串里有 AccessKeyId 与签名
 	}
 	defer resp.Body.Close()
 	data, rerr := io.ReadAll(io.LimitReader(resp.Body, 256*1024))

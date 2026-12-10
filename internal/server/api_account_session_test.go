@@ -150,8 +150,9 @@ func TestFailedPasswordChangeRevokesNothing(t *testing.T) {
 	other := loginSession(t, s)
 
 	w := postAccount(t, s, current, `{"oldPassword":"wrong-password","newPassword":"brand-new-passphrase"}`)
-	if w.Code != http.StatusUnauthorized {
-		t.Fatalf("当前密码错误应当 401，得到 %d：%s", w.Code, w.Body.String())
+	// 403 而不是 401：401 会让前端拦截器当成会话失效直接登出（审计 L-05）。
+	if w.Code != http.StatusForbidden {
+		t.Fatalf("当前密码错误应当 403，得到 %d：%s", w.Code, w.Body.String())
 	}
 	if !sessionAlive(t, s, current) || !sessionAlive(t, s, other) {
 		t.Error("鉴权失败时不该动任何会话")

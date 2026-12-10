@@ -120,9 +120,23 @@ func (m *Module) serve(w http.ResponseWriter, r *http.Request) {
 		m.reject(w, r, rc, nil, remote, http.StatusTooManyRequests, "超出每秒请求数限制", start, testing)
 		return
 	}
+	// 反复猜错令牌的来源先挡在外面（审计 N-04）。只在配了鉴权的接收器上计数与拦截，
+	// 不鉴权的接收器本来就不存在"猜"这回事。
+	authKey := ipx.LimitKey(r)
+	if rc.cfg.AuthType != "" && rc.cfg.AuthType != "none" && m.authFails.blocked(authKey, start) {
+		m.reject(w, r, rc, nil, remote, http.StatusTooManyRequests, "令牌校验失败次数过多，已临时拒绝该来源", start, testing)
+		return
+	}
 	if why := checkAuth(rc, r); why != "" {
+		if m.authFails.fail(authKey, start) {
+			m.log.Warn("消息路由入站令牌校验连续失败，已临时拒绝该来源",
+				"receiver", rc.cfg.Name, "remote", remote, "minutes", int(authBanFor/time.Minute))
+		}
 		m.reject(w, r, rc, nil, remote, http.StatusUnauthorized, why, start, testing)
 		return
+	}
+	if rc.cfg.AuthType != "" && rc.cfg.AuthType != "none" {
+		m.authFails.ok(authKey)
 	}
 
 	// 并发闸：从这一行往下才开始花内存（读体、解析、渲染），所以名额占在这里。

@@ -185,3 +185,65 @@ func TestAuditUpdateUsesExplicitEnabledAccessor(t *testing.T) {
 		})
 	}
 }
+
+// 审计 S-04：凭证的 PUT 会把 "******" 占位符还原成真实密钥再落盘；响应必须按列表口径重新脱敏，
+// 否则这里就是密钥明文离开后端的唯一出口。
+func TestCredentialPutResponseIsMasked(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	manager := config.NewManager(t.TempDir() + "/config.json")
+	if err := manager.Load(); err != nil {
+		t.Fatal(err)
+	}
+	if err := manager.Update(func(c *config.Config) {
+		c.Credentials = []config.Credential{{ID: "c1", Name: "cf", Provider: "cloudflare",
+			Secrets: map[string]string{"apiToken": "REAL-SECRET-TOKEN-VALUE"}}}
+	}); err != nil {
+		t.Fatal(err)
+	}
+	s := &Server{deps: Deps{Config: manager}}
+	router := gin.New()
+	s.registerResourceRoutes(router.Group(""))
+
+	w := performJSONRequest(router, http.MethodPut, "/credentials/c1",
+		`{"id":"c1","name":"cf2","provider":"cloudflare","secrets":{"apiToken":"******"}}`)
+	if w.Code != http.StatusOK {
+		t.Fatalf("保存应成功：%d %s", w.Code, w.Body.String())
+	}
+	if strings.Contains(w.Body.String(), "REAL-SECRET-TOKEN-VALUE") {
+		t.Fatalf("PUT 响应回显了明文密钥：%s", w.Body.String())
+	}
+	if got := manager.Get().Credentials[0].Secrets["apiToken"]; got != "REAL-SECRET-TOKEN-VALUE" {
+		t.Fatalf("占位符应还原成原密钥落盘，实际 %q", got)
+	}
+}
+
+// 审计 R-02：条数上限在写锁里复核——并发新增不能一起越过上限。
+func TestCRUDMaxCountHeldUnderConcurrency(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	manager := config.NewManager(t.TempDir() + "/config.json")
+	if err := manager.Load(); err != nil {
+		t.Fatal(err)
+	}
+	s := &Server{deps: Deps{Config: manager}}
+	router := gin.New()
+	registerCRUD(s, router.Group(""), "credentials", resource[config.Credential]{
+		get:      func(c *config.Config) []config.Credential { return c.Credentials },
+		set:      func(c *config.Config, v []config.Credential) { c.Credentials = v },
+		id:       func(v *config.Credential) string { return v.ID },
+		setID:    func(v *config.Credential, id string) { v.ID = id },
+		maxCount: 3,
+	})
+	done := make(chan struct{})
+	for i := 0; i < 20; i++ {
+		go func() {
+			performJSONRequest(router, http.MethodPost, "/credentials", `{"name":"x","provider":"cloudflare"}`)
+			done <- struct{}{}
+		}()
+	}
+	for i := 0; i < 20; i++ {
+		<-done
+	}
+	if n := len(manager.Get().Credentials); n != 3 {
+		t.Fatalf("上限 3 条，并发新增后实际 %d 条", n)
+	}
+}

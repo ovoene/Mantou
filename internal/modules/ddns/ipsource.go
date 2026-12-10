@@ -126,7 +126,7 @@ func ipFromPublic(ctx context.Context, stack string) (string, error) {
 		req.Header.Set("User-Agent", "curl/8.0")
 		resp, err := client.Do(req)
 		if err != nil {
-			lastErr = err
+			lastErr = netguard.RedactURLError(err)
 			continue
 		}
 		body, err := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
@@ -292,7 +292,7 @@ func ipFromURL(ctx context.Context, rawURL, pattern, stack string, blockPrivate 
 	}
 	resp, err := client.Do(req)
 	if err != nil {
-		return "", err
+		return "", netguard.RedactURLError(err)
 	}
 	defer resp.Body.Close()
 

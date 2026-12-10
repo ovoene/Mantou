@@ -5,6 +5,7 @@ import {
   type Appearance,
   defaultAppearance,
   cloneAppearance,
+  isBuiltinLightGradient,
 } from './appearanceTypes'
 
 const CACHE_KEY = 'mantou.appearance'
@@ -63,9 +64,23 @@ function isSafeColor(v: string): boolean {
   return /^rgba?\(\s*\d{1,3}\s*,\s*\d{1,3}\s*,\s*\d{1,3}\s*(,\s*(0|1|0?\.\d+)\s*)?\)$/i.test(s)
 }
 
-// 转义背景图路径中的引号，防止拼接 url("...") 时逃逸。
+// 转义背景图路径，防止拼接 url("...") 时逃逸（审计 S-07）。
+// CSS 字符串里能结束或打断它的不只有引号：反斜杠是转义符，换行会让字符串非法、
+// 从而把后面的内容当成新的声明。一律百分号编码，对 URL 本身是等价的。
 function escapeUrlPath(p: string): string {
-  return (p || '').replace(/"/g, '%22').replace(/'/g, '&#39;')
+  return (p || '')
+    // eslint-disable-next-line no-control-regex
+    .replace(/[\u0000-\u001f\u007f]/g, '')
+    .replace(/\\/g, '%5C')
+    .replace(/"/g, '%22')
+    .replace(/'/g, '%27')
+    .replace(/[()]/g, (c) => (c === '(' ? '%28' : '%29'))
+}
+
+// 背景图只接受站内上传（/uploads/...）或 https 外链，其余（javascript:、data:、http:）一律不用。
+function isSafeImageRef(v: string): boolean {
+  const s = (v || '').trim()
+  return s.startsWith('/uploads/') || /^https:\/\//i.test(s)
 }
 
 // 将一份外观配置写入 :root 的 CSS 变量——这是「实时预览」的核心。
@@ -99,14 +114,27 @@ export function applyAppearance(a: Appearance) {
     ? mixHex(a.colors.primary, '#0b0e14', 0.2)
     : mixHex(a.colors.primary, '#ffffff', 0.12)
   const bg = a.background
-  if (bg.type === 'image' && bg.value) {
+  // shown 实际画上去的背景种类，写到 :root 的 data-bg 上：背景是图片时，装饰元素层
+  // （components/AppBackdrop.vue）要让开，免得圆环、点阵叠在用户自己的图上（见 style.css）。
+  let shown: 'image' | 'gradient' | 'color' = 'color'
+  if (bg.type === 'image' && bg.value && isSafeImageRef(bg.value)) {
     // 上传的背景图为后端相对路径（/uploads/...），子路径部署时需拼上访问前缀；转义路径引号防逃逸。
     root.style.setProperty('--mt-bg-image', `url("${escapeUrlPath(withBase(bg.value))}")`)
-  } else if (bg.type === 'gradient' && bg.value && isSafeGradient(bg.value)) {
+    shown = 'image'
+  } else if (
+    bg.type === 'gradient' &&
+    bg.value &&
+    isSafeGradient(bg.value) &&
+    // 内置的浅色渐变（配色预设与改版前的默认）在深色模式下不画，改用下面跟随主色的深色底；
+    // 否则就是深色卡片压在一片浅色背景上。用户自己写的渐变不受影响。
+    !(dark && isBuiltinLightGradient(bg.value))
+  ) {
     root.style.setProperty('--mt-bg-image', bg.value)
+    shown = 'gradient'
   } else {
     root.style.setProperty('--mt-bg-image', 'none')
   }
+  root.setAttribute('data-bg', shown)
   // 背景底色：显式纯色用其值，否则跟随主色自动生成（整页主题统一）。
   if (bg.type === 'color' && bg.value && isSafeColor(bg.value)) {
     root.style.setProperty('--mt-bg-color', bg.value)

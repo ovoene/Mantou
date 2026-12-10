@@ -40,13 +40,23 @@ var ErrBlocked = errors.New("已按内网防护策略拦截出站请求")
 //
 // 表在包初始化时解析一次，判定时线性遍历。刻意不写成手工位比较：条目数是常量，
 // 遍历开销可忽略，而 CIDR 字面量能与 RFC 逐条对照，往后补网段也不会算错掩码。
+//
+// 审计 S-06 补的三条：
+//   - 0.0.0.0/8         "本网络"（RFC 6890）。IsUnspecified 只认 0.0.0.0 一个地址，
+//     而 Linux/macOS 会把 0.x.y.z 当成本机去连——等于回环的另一个写法。
+//   - 64:ff9b:1::/48    本地使用的 NAT64 前缀（RFC 8215），与 64:ff9b::/96 同理内嵌 IPv4。
+//   - ::ffff:0:0:0/96   IPv4-translated（RFC 2765），同样内嵌 IPv4；它不是 IPv4 映射地址，
+//     To4() 不会把它归一成 4 字节，前面那道归一拦不住。
 var reservedNets = []*net.IPNet{
+	mustCIDR("0.0.0.0/8"),
 	mustCIDR("100.64.0.0/10"),
 	mustCIDR("192.0.0.0/24"),
 	mustCIDR("192.88.99.0/24"),
 	mustCIDR("198.18.0.0/15"),
 	mustCIDR("240.0.0.0/4"),
 	mustCIDR("64:ff9b::/96"),
+	mustCIDR("64:ff9b:1::/48"),
+	mustCIDR("::ffff:0:0:0/96"),
 	mustCIDR("2001::/32"),
 	mustCIDR("2002::/16"),
 }
@@ -213,6 +223,12 @@ func newDialer(enabled bool) *net.Dialer {
 	d := &net.Dialer{Timeout: dialTimeout, KeepAlive: dialKeepAlive}
 	if enabled {
 		d.Control = controlBlockPrivate
+	} else {
+		// 内网防护关着时也始终拦链路本地（审计 N-05）：与 Web 服务反代的口径一致。
+		// 计划任务的 HTTP 动作、通知的自定义 Webhook、DDNS 的自定义取址都是用户填的地址，
+		// 169.254.169.254 上挂着云主机的临时凭证；而且失败时会回显一段响应内容。
+		// 内网（192.168.x.x 之类）照旧放行——那是这些功能的正常用途。
+		d.Control = BlockLinkLocal
 	}
 	return d
 }
@@ -235,12 +251,28 @@ func newTransport(enabled bool) *http.Transport {
 		// 一旦经代理转发，拨号目标就变成代理本身，真实目标由代理去解析——钩子只会去校验代理地址，
 		// 防护形同虚设；而代理若部署在内网（127.0.0.1:8080 之类），这一拨号还会被自己拦下。
 		// 两种结果都不可接受，故防护路径一律直连。
-		tr.Proxy = http.ProxyFromEnvironment
+		tr.Proxy = proxyBlockingLinkLocal
 	}
 	if enabled {
 		warnProxyIgnored()
 	}
 	return tr
+}
+
+// proxyBlockingLinkLocal 是 http.ProxyFromEnvironment 加一道链路本地检查（审计 N-05）。
+//
+// 走代理时拨号目标是代理本身，Dialer.Control 上的 BlockLinkLocal 看到的只是代理地址，
+// 真实目标由代理去连——169.254.169.254 就这样绕了过去。所以在选代理之前先看一眼目标：
+// 是链路本地的 IP 字面量就直接拒绝。目标写成域名、由代理解析到链路本地的情形这里管不到，
+// 那需要在本机先解析一遍，代价与误判都不值得；元数据端点在实践中几乎总是以 IP 字面量出现。
+func proxyBlockingLinkLocal(req *http.Request) (*url.URL, error) {
+	if req != nil && req.URL != nil {
+		if ip := net.ParseIP(strings.Trim(req.URL.Hostname(), "[]")); ip != nil && IsLinkLocal(ip) {
+			return nil, fmt.Errorf("%w：目标 %s 属于链路本地地址段（各家云的实例元数据端点就在这一段上）",
+				ErrLinkLocalBlocked, ip.String())
+		}
+	}
+	return http.ProxyFromEnvironment(req)
 }
 
 // proxyEnvVars 是可能声明"本机只能经代理出网"的环境变量。
@@ -332,8 +364,12 @@ var redirectKeepHeaders = map[string]bool{
 // # 为什么"同主机但降级到 http"也算换了地方
 //
 // 头明文过线比换主机更直接：中间任何一跳都读得到。所以判据是
-// 「主机名相同**且**没有从 https 掉到 http」，两个条件都满足才留头。
-// 端口变了不算（`https://h:443` → `https://h:8443` 仍是同一家的服务）。
+// 「主机名相同、端口相同**且**没有从 https 掉到 http」，三个条件都满足才留头。
+//
+// 端口也要比（审计 S-06）：同一台机器的不同端口上跑的常常是互不相干、互不信任的服务
+// （面板 + 若干自建应用），`https://h:8443` 跳到 `https://h:9000` 时把 `X-Api-Key` 一并带过去，
+// 就是把甲服务的凭证交给了乙服务。缺省端口按协议补齐（https→443、http→80）再比，
+// 所以 `https://h` → `https://h:443` 不算换了地方；`http://h` → `https://h`（80→443 的标准升级）也不算。
 func CheckRedirect(req *http.Request, via []*http.Request) error {
 	if len(via) >= maxRedirects {
 		return fmt.Errorf("重定向次数过多（已跳 %d 次）", len(via))
@@ -376,7 +412,29 @@ func keepsHeadersAcross(prev, next *url.URL) bool {
 	if !strings.EqualFold(prev.Hostname(), next.Hostname()) {
 		return false
 	}
+	if pp, np := effectivePort(prev), effectivePort(next); pp != np {
+		// 唯一放行的换端口：http 缺省端口升级到 https 缺省端口（站点最常见的 301 升级）。
+		upgrade := pp == "80" && np == "443" &&
+			strings.EqualFold(prev.Scheme, "http") && strings.EqualFold(next.Scheme, "https")
+		if !upgrade {
+			return false
+		}
+	}
 	return !(strings.EqualFold(prev.Scheme, "https") && !strings.EqualFold(next.Scheme, "https"))
+}
+
+// effectivePort 返回 URL 的端口；没写端口时按协议补齐缺省值。
+func effectivePort(u *url.URL) string {
+	if p := u.Port(); p != "" {
+		return p
+	}
+	switch strings.ToLower(u.Scheme) {
+	case "https":
+		return "443"
+	case "http":
+		return "80"
+	}
+	return ""
 }
 
 // HTTPClient 返回一个 *http.Client；enabled 为真时其底层拨号受内网防护约束。

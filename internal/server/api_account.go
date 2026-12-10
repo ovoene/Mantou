@@ -54,7 +54,9 @@ func (s *Server) handleChangeAccount(c *gin.Context) {
 	// 任何账户变更都要求验证当前密码。
 	if !auth.VerifyPassword(cfg.Auth.PasswordHash, req.OldPassword) {
 		s.reauthFail(c)
-		respondError(c, http.StatusUnauthorized, "当前密码错误")
+		// 403 而不是 401（审计 L-05）：前端拦截器把 401 当"会话失效"直接登出，
+		// 输错一次旧密码就被踢回登录页。其余几处二次验密失败也都是 403。
+		respondError(c, http.StatusForbidden, "当前密码错误")
 		return
 	}
 	s.reauthOK(c)
@@ -68,8 +70,8 @@ func (s *Server) handleChangeAccount(c *gin.Context) {
 		respondError(c, http.StatusBadRequest, fmt.Sprintf("用户名最多 %d 个字节", maxLoginUserKeyLen))
 		return
 	}
-	if changePass && len(req.NewPassword) < 6 {
-		respondError(c, http.StatusBadRequest, "新密码至少 6 个字符")
+	if changePass && len(req.NewPassword) < minPasswordLen {
+		respondError(c, http.StatusBadRequest, fmt.Sprintf("新密码至少 %d 个字符", minPasswordLen))
 		return
 	}
 	if changePass && len(req.NewPassword) > auth.MaxPasswordBytes {
@@ -352,16 +354,9 @@ func (s *Server) handleDeleteBackground(c *gin.Context) {
 		respondError(c, http.StatusInternalServerError, "删除背景图失败: "+err.Error())
 		return
 	}
-	// 将背景重置为默认渐变，确保配置不再引用已删除的文件。
+	// 将背景重置为默认背景，确保配置不再引用已删除的文件。
 	if err := s.deps.Config.Update(func(c *config.Config) {
-		c.Settings.Appearance.Background = config.AppearanceBackground{
-			Type:           "gradient",
-			Value:          "linear-gradient(135deg,#e6efff 0%,#f3f0ff 100%)",
-			Blur:           0,
-			OverlayOpacity: 0.15,
-			Fit:            "cover",
-			Position:       "center",
-		}
+		c.Settings.Appearance.Background = config.DefaultAppearance().Background
 	}); err != nil {
 		respondError(c, http.StatusInternalServerError, "更新外观失败")
 		return

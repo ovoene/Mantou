@@ -153,3 +153,24 @@ func TestStripInvisibleIsIdempotent(t *testing.T) {
 		}
 	}
 }
+
+// 审计 L-02：FitBytes 的结果连同后缀都不超过上限，且按字符边界截断。
+func TestFitBytes(t *testing.T) {
+	const suffix = "…（已截断）"
+	long := strings.Repeat("告警内容", 3000)
+	for _, max := range []int{2048, 4096, 20000, 100} {
+		got := FitBytes(long, max, suffix)
+		if len(got) > max {
+			t.Errorf("上限 %d，实际 %d 字节", max, len(got))
+		}
+		if !utf8.ValidString(got) {
+			t.Errorf("上限 %d 时截出了半个字符", max)
+		}
+		if !strings.HasSuffix(got, suffix) {
+			t.Errorf("上限 %d 时应带截断标记", max)
+		}
+	}
+	if got := FitBytes("短消息", 2048, suffix); got != "短消息" {
+		t.Errorf("放得下时应原样返回，实际 %q", got)
+	}
+}

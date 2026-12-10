@@ -24,6 +24,7 @@ import (
 	"mantou/internal/auth"
 	"mantou/internal/config"
 	"mantou/internal/strutil"
+	"mantou/internal/version"
 
 	"github.com/gin-gonic/gin"
 )
@@ -130,10 +131,13 @@ const (
 // handleSelfUpdate 接收上传的 tar.gz 更新包，就地替换当前可执行文件后重启。
 // 流程：流式解包 → 定位包内同名可执行文件 → 架构校验 → 签名校验 → `-version` 冒烟测试 →
 // 备份现有二进制 → 原子 rename 覆盖 → 覆盖后复检（失败则自动回滚）→ 延时以新二进制重启。
-// 仅在非 Windows 平台生效（Windows 无法替换正在运行的可执行文件）。
+// 仅在 Linux 上生效（审计 L-04）：Windows 无法替换正在运行的可执行文件；
+// macOS 的发布包是 Mach-O 且没有 .sig，架构校验（detectBinaryArch）只认 ELF，
+// 以前放行到那一步才报"不是有效的 Linux 可执行文件"，与 README 的说法也对不上。
+// 这里在最前面就说清楚，让三处口径一致。
 func (s *Server) handleSelfUpdate(c *gin.Context) {
-	if runtime.GOOS == "windows" {
-		respondError(c, http.StatusNotImplemented, "Windows 平台不支持在线覆盖更新，请手动替换后重启")
+	if runtime.GOOS != "linux" {
+		respondError(c, http.StatusNotImplemented, "在线覆盖更新仅支持 Linux；当前平台请停止程序、手动替换可执行文件后再启动")
 		return
 	}
 
@@ -279,15 +283,29 @@ func (s *Server) handleSelfUpdate(c *gin.Context) {
 		s.reauthOK(c)
 	}
 
+	// 配置了签名公钥、又没走上传前的密码验证，但请求里带了账户与密码（直接调接口的做法）：
+	// 照样复核一次。签名放行的包不许降级（见下方 signedUpdateGate），而降级的提示里给出的
+	// 两条路——先在界面验证密码，或直接带上账户与密码——都得真的走得通。
+	passwordVerified := needPassword
+	if signKey != "" && !granted && (acct != "" || pwd != "") {
+		if !s.reauthAllowed(c) {
+			return
+		}
+		defer s.reauthDone(c)
+		if !adminCredentialsOK(cfg.Auth, acct, pwd) {
+			s.reauthFail(c)
+			s.deps.Log.Warn("自更新：随包附带的身份复核失败，已拒绝",
+				"exe", exeName, "operator", operator(c), "ip", c.ClientIP())
+			respondError(c, http.StatusForbidden, "账户或密码错误，更新包已拒绝")
+			return
+		}
+		s.reauthOK(c)
+		passwordVerified = true
+	}
+
 	// auth 记下这次凭什么放行：签名、当场带的密码，还是上传前那次验证换来的一次性授权。
 	// 事后排查"这个包是不是本人传的"时，日志里要分得清是哪一种。
-	authMode := "signature"
-	switch {
-	case needPassword:
-		authMode = "password"
-	case signKey == "":
-		authMode = "grant"
-	}
+	authMode := updateAuthMode(passwordVerified, granted)
 	s.deps.Log.Info("收到自更新请求", "exe", exeName, "declaredSize", c.Request.ContentLength,
 		"operator", operator(c), "ip", c.ClientIP(), "auth", authMode)
 
@@ -377,13 +395,26 @@ func (s *Server) handleSelfUpdate(c *gin.Context) {
 	// 一旦这种二进制覆盖上去，面板将无法再启动，而自更新接口本身也随之失效——
 	// 用户失去「再上传一个正确包救回来」的唯一途径，只能登机器手动恢复。
 	// 因此这里先把候选二进制跑一遍 `-version`，不通过就拒绝覆盖，当前版本毫发无伤。
-	if err := smokeTestBinary(tmpPath); err != nil {
+	newVer, err := smokeTestBinary(tmpPath)
+	if err != nil {
 		_ = os.Remove(tmpPath)
 		s.deps.Log.Warn("自更新：候选二进制冒烟测试失败，已拒绝覆盖", "exe", exeName, "err", err.Error())
 		respondError(c, http.StatusBadRequest, "更新包无法正常运行，已拒绝覆盖（当前版本未受影响）："+err.Error())
 		return
 	}
-	s.deps.Log.Info("自更新：候选二进制冒烟测试通过", "exe", exeName)
+	s.deps.Log.Info("自更新：候选二进制冒烟测试通过", "exe", exeName, "version", newVer)
+
+	// 防回滚（审计 N-06）：签名只证明"这是官方发布过的包"，不证明"这是该装的版本"。
+	// 仅凭签名放行（没有这次上传前的密码验证）时，不许装比当前更旧的版本——否则一条被盗的
+	// 会话就能把程序降回某个已签名、但带着已知漏洞的旧版。真要降级，走界面上传
+	//（每次都先验密码，见 handleSelfUpdateAuth），或直接调接口时附上账户与密码。
+	if msg := signedUpdateGate(authMode, newVer, version.Load().Version); msg != "" {
+		_ = os.Remove(tmpPath)
+		s.deps.Log.Warn("自更新：拒绝未复核身份的降级或无法识别版本的包", "exe", exeName, "from", version.Load().Version,
+			"to", newVer, "operator", operator(c), "ip", c.ClientIP())
+		respondError(c, http.StatusForbidden, msg)
+		return
+	}
 
 	// 备份现有二进制，供覆盖后复检失败时自动回滚，也供管理员事后手动回退。
 	backupPath := exePath + ".bak"
@@ -401,7 +432,7 @@ func (s *Server) handleSelfUpdate(c *gin.Context) {
 
 	// 覆盖后复检：确认落到最终路径上的二进制仍可运行（排除 rename/权限/文件系统层面的意外）。
 	// 失败则用备份原子回滚，保证「更新失败也一定能重启回旧版本」。
-	if err := smokeTestBinary(exePath); err != nil {
+	if _, err := smokeTestBinary(exePath); err != nil {
 		if rollbackErr := os.Rename(backupPath, exePath); rollbackErr != nil {
 			s.deps.Log.Error("自更新：覆盖后复检失败且自动回滚失败，请手动恢复",
 				"verify", err.Error(), "rollback", rollbackErr.Error(), "backup", backupPath)
@@ -440,7 +471,57 @@ func (s *Server) handleSelfUpdate(c *gin.Context) {
 // smokeTestBinary 以 `-version` 运行候选二进制，验证它至少能被内核加载、正常执行并退出。
 // 这是「能不能跑」最廉价的判据：main 在 flag.Parse 后立即打印版本并 os.Exit(0)，
 // 不读配置、不监听端口、不触碰数据目录，因此对运行中的实例零副作用。
-func smokeTestBinary(path string) error {
+//
+// 返回 -version 输出里的版本号（"Mantou Ver x.y.z" 中的 x.y.z），取不到时为空串。
+// updateAuthMode 记下这次凭什么放行：当场复核过的密码、上传前那次验证换来的一次性授权，
+// 还是仅凭签名。
+//
+// 授权要排在"签名"前面判断：配置了签名公钥时，用户在界面上先验证密码、再上传，
+// 这次上传就是经过身份复核的，应当与未配置公钥时同等对待。早先这里只在"没配公钥"时
+// 才认授权，于是配了公钥的实例上，降级提示让用户"先验证密码再上传"，验证完照样被拒，
+// 是一条走不出去的循环。
+func updateAuthMode(passwordVerified, granted bool) string {
+	switch {
+	case passwordVerified:
+		return "password"
+	case granted:
+		return "grant"
+	}
+	return "signature"
+}
+
+// signedUpdateGate 仅凭签名放行的更新包要满足的额外条件；返回非空即为拒绝理由。
+//
+// 签名只证明"这是官方发布过的包"，不证明"这是该装的版本"（审计 N-06）。两种情况必须先复核身份：
+//   - 版本低于当前：一条被盗的会话不能把程序降回某个已签名、但带着已知漏洞的旧版；
+//   - 版本号认不出来：isDowngrade 在认不出时返回 false（不知道就不算降级），
+//     若在这里照单全收，"认不出版本"就成了绕过降级检查的口子。
+func signedUpdateGate(authMode, candidate, current string) string {
+	if authMode != "signature" {
+		return ""
+	}
+	const how = "请在「关于」页点击「上传更新包」并验证密码后再上传，或直接调用接口时附上账户与密码"
+	if !plausibleVersion(candidate) {
+		return fmt.Sprintf("无法从更新包识别版本号（-version 输出里没有可解析的版本）。仅凭签名不能安装这样的包，%s", how)
+	}
+	if isDowngrade(candidate, current) {
+		return fmt.Sprintf("更新包版本（%s）低于当前版本（%s）。降级需要先验证密码：%s", candidate, current, how)
+	}
+	return ""
+}
+
+// plausibleVersion 版本号的第一段是不是数字（1.2.3、1.2.3-beta 都算；dev、空串、乱码不算）。
+// normalizeVersion 只做去前缀，任何非空输入都会原样返回，拿它判"认得出"太宽。
+func plausibleVersion(v string) bool {
+	n := normalizeVersion(v)
+	if n == "" {
+		return false
+	}
+	_, ok := atoiSafe(strings.SplitN(n, ".", 2)[0])
+	return ok
+}
+
+func smokeTestBinary(path string) (string, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), updateSmokeTestTimeout)
 	defer cancel()
 	// 继承当前进程环境：二进制为 CGO_ENABLED=0 的静态可执行文件，本不依赖环境变量，
@@ -450,16 +531,36 @@ func smokeTestBinary(path string) error {
 	// 运行时/加载器的报错（可能含中文），按字节直接切会产出乱码。
 	detail := strutil.Truncate(strings.TrimSpace(string(out)), 200, "…")
 	if ctx.Err() != nil {
-		return fmt.Errorf("运行 -version 超时（%s）", updateSmokeTestTimeout)
+		return "", fmt.Errorf("运行 -version 超时（%s）", updateSmokeTestTimeout)
 	}
 	if err != nil {
-		return fmt.Errorf("无法执行（%v）：%s", err, detail)
+		return "", fmt.Errorf("无法执行（%v）：%s", err, detail)
 	}
 	// main 的 -version 输出形如 "Mantou Ver x.y.z"；对不上说明这不是本程序的二进制。
 	if !strings.Contains(detail, "Mantou") {
-		return fmt.Errorf("-version 输出不像本程序：%s", detail)
+		return "", fmt.Errorf("-version 输出不像本程序：%s", detail)
 	}
-	return nil
+	return parseVersionOutput(detail), nil
+}
+
+// parseVersionOutput 从 "Mantou Ver x.y.z" 里取出 x.y.z；格式不符时返回空串。
+func parseVersionOutput(out string) string {
+	fields := strings.Fields(out)
+	for i := 0; i+1 < len(fields); i++ {
+		if strings.EqualFold(fields[i], "Ver") {
+			return fields[i+1]
+		}
+	}
+	return ""
+}
+
+// isDowngrade 判断 candidate 是否明确旧于 current。任一侧取不到版本号时不判定为降级
+// （开发构建、格式变化）——那种情况交给签名与其余检查，不在这里误拦。
+func isDowngrade(candidate, current string) bool {
+	if normalizeVersion(candidate) == "" || normalizeVersion(current) == "" {
+		return false
+	}
+	return versionGreater(current, candidate)
 }
 
 // backupExecutable 为当前可执行文件建立备份。优先使用硬链接：与源文件共用同一 inode，
