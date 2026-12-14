@@ -1,8 +1,10 @@
 package server
 
 import (
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
+	"sort"
 	"sync"
 	"time"
 
@@ -49,6 +51,63 @@ type sessionEntry struct {
 	lastSeenAt      time.Time // 最后一次收到本会话鉴权请求的时刻（含后台轮询；表满淘汰时按它排序）
 	lastActiveAt    time.Time // 最后一次收到非静默请求（用户操作）的时刻：闲置超时的起点（审计 N-07）
 	pendingDeleteAt time.Time // 非零表示已进入"待删除"宽限
+
+	// 以下几项只用于「登录设备」列表（见 list）：让管理员认得出哪条会话是哪台设备，
+	// 并能单独把它踢下去。它们不参与任何鉴权判定。
+	id        string    // 对外的会话编号：随机生成，与令牌无关，泄露了也推不出令牌
+	createdAt time.Time // 登录时刻
+	loginIP   string    // 登录时的来源地址
+	lastIP    string    // 最近一次请求的来源地址（手机切换网络、笔记本换了 Wi-Fi 时会变）
+	userAgent string    // 浏览器标识，前端据此显示「Chrome · Windows」之类
+}
+
+// sessionMeta 登录时随会话记下的来源信息。
+type sessionMeta struct {
+	IP        string
+	UserAgent string
+}
+
+// sessionUAMax 浏览器标识的保留长度上限。正常的 UA 在 150 字符上下；
+// 请求头可以很长，而这张表要常驻内存，没有理由原样存一段几 KB 的头。
+const sessionUAMax = 300
+
+// sessionInfo 是「登录设备」列表的一行。时间均为 Unix 秒。
+type sessionInfo struct {
+	ID           string `json:"id"`
+	Current      bool   `json:"current"` // 是不是发起本次请求的这条会话
+	CreatedAt    int64  `json:"createdAt"`
+	LastActiveAt int64  `json:"lastActiveAt"` // 最近一次用户操作
+	LastSeenAt   int64  `json:"lastSeenAt"`   // 最近一次任何请求（含后台轮询）
+	ExpiresAt    int64  `json:"expiresAt"`
+	LoginIP      string `json:"loginIp"`
+	LastIP       string `json:"lastIp"`
+	UserAgent    string `json:"userAgent"`
+	// Closing 表示这条会话的最后一个标签页已关闭、正处在 15 秒宽限里（刷新会救活它）。
+	Closing bool `json:"closing"`
+}
+
+func newSessionID() string {
+	var b [12]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		// crypto/rand 在受支持的平台上不会失败；真失败了退回时间戳，只影响编号的不可预测性，
+		// 而这个编号本来就不是凭据。
+		return hex.EncodeToString([]byte(time.Now().Format("150405.000000000")))
+	}
+	return hex.EncodeToString(b[:])
+}
+
+func clipUA(ua string) string {
+	out := make([]rune, 0, len(ua))
+	for _, r := range ua {
+		if r < 0x20 || r == 0x7f {
+			continue // 控制字符不进表，免得前端或日志里显示出怪东西
+		}
+		out = append(out, r)
+		if len(out) >= sessionUAMax {
+			break
+		}
+	}
+	return string(out)
 }
 
 // sessionRegistry 维护服务端会话状态，使"关闭最后一个标签"可主动失效，
@@ -118,8 +177,13 @@ func sessionKey(token string) string {
 	return hex.EncodeToString(sum[:])
 }
 
-// add 注册一个新会话（登录成功时调用）。
+// add 注册一个新会话（登录成功时调用）。不带来源信息，「登录设备」列表里那几栏为空。
 func (r *sessionRegistry) add(token, username string, ttl time.Duration) {
+	r.addWithMeta(token, username, ttl, sessionMeta{})
+}
+
+// addWithMeta 同 add，同时记下来源地址与浏览器标识。
+func (r *sessionRegistry) addWithMeta(token, username string, ttl time.Duration, meta sessionMeta) {
 	now := time.Now()
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -131,6 +195,11 @@ func (r *sessionRegistry) add(token, username string, ttl time.Duration) {
 		expiresAt:    now.Add(ttl),
 		lastSeenAt:   now,
 		lastActiveAt: now,
+		id:           newSessionID(),
+		createdAt:    now,
+		loginIP:      meta.IP,
+		lastIP:       meta.IP,
+		userAgent:    clipUA(meta.UserAgent),
 	}
 	if n := len(r.entries); n > r.peak {
 		r.peak = n
@@ -335,4 +404,109 @@ func (r *sessionRegistry) markPendingDelete(token string) {
 			}
 		}
 	})
+}
+
+// meta 返回会话登录时记下的来源信息（换发令牌时沿用，见 rotateCurrentSession）。
+func (r *sessionRegistry) meta(token string) (sessionMeta, bool) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	e, ok := r.entries[sessionKey(token)]
+	if !ok {
+		return sessionMeta{}, false
+	}
+	return sessionMeta{IP: e.loginIP, UserAgent: e.userAgent}, true
+}
+
+// noteIP 记下会话最近一次请求的来源地址。鉴权通过之后调用，不改任何时间戳。
+func (r *sessionRegistry) noteIP(token, ip string) {
+	if ip == "" {
+		return
+	}
+	key := sessionKey(token)
+	r.mu.RLock()
+	e, ok := r.entries[key]
+	same := ok && e.lastIP == ip
+	r.mu.RUnlock()
+	if !ok || same {
+		return // 绝大多数请求走到这里：只拿读锁
+	}
+	r.mu.Lock()
+	if e, ok := r.entries[key]; ok {
+		e.lastIP = ip
+	}
+	r.mu.Unlock()
+}
+
+// list 返回仍然有效的会话，当前会话排第一，其余按最近活动倒序。只读，不刷新时间戳。
+//
+// 「有效」与 valid() 同一口径：未过绝对期限、未闲置超时、待删除宽限未过。
+// 已经判死只是还没被清扫的条目不列出来——列出来的每一条都应该是「踢了才会下线」的。
+func (r *sessionRegistry) list(current string, idle time.Duration) []sessionInfo {
+	var curKey string
+	if current != "" {
+		curKey = sessionKey(current)
+	}
+	now := time.Now()
+	r.mu.RLock()
+	out := make([]sessionInfo, 0, len(r.entries))
+	for k, e := range r.entries {
+		if now.After(e.expiresAt) {
+			continue
+		}
+		if idle > 0 && now.Sub(e.lastActiveAt) > idle {
+			continue
+		}
+		if !e.pendingDeleteAt.IsZero() && now.After(e.pendingDeleteAt) {
+			continue
+		}
+		out = append(out, sessionInfo{
+			ID:           e.id,
+			Current:      k == curKey,
+			CreatedAt:    e.createdAt.Unix(),
+			LastActiveAt: e.lastActiveAt.Unix(),
+			LastSeenAt:   e.lastSeenAt.Unix(),
+			ExpiresAt:    e.expiresAt.Unix(),
+			LoginIP:      e.loginIP,
+			LastIP:       e.lastIP,
+			UserAgent:    e.userAgent,
+			Closing:      !e.pendingDeleteAt.IsZero(),
+		})
+	}
+	r.mu.RUnlock()
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Current != out[j].Current {
+			return out[i].Current
+		}
+		if out[i].LastActiveAt != out[j].LastActiveAt {
+			return out[i].LastActiveAt > out[j].LastActiveAt
+		}
+		return out[i].ID < out[j].ID
+	})
+	return out
+}
+
+// revokeID 按对外编号删除一条会话。keep 是调用方自己的令牌：编号恰好指向它时不删，
+// 返回 (false, true)——踢自己应该走「退出登录」，那条路会顺带清掉浏览器里的 Cookie。
+// 返回值：removed 是否删掉了，self 是否命中了调用方自己。
+func (r *sessionRegistry) revokeID(id, keep string) (removed, self bool) {
+	if id == "" {
+		return false, false
+	}
+	var keepKey string
+	if keep != "" {
+		keepKey = sessionKey(keep)
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for k, e := range r.entries {
+		if e.id != id {
+			continue
+		}
+		if k == keepKey {
+			return false, true
+		}
+		delete(r.entries, k)
+		return true, false
+	}
+	return false, false
 }

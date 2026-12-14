@@ -33,6 +33,39 @@ func checkPanelDomainReserved(cfg *config.Config, domain, who string) error {
 	return fmt.Errorf("域名 %s 是面板的访问域名，不能同时给%s使用；请改用其他域名", domain, who)
 }
 
+// checkPanelDomainUnclaimed 是 checkPanelDomainReserved 的反方向（审计 L-04）：
+// 把面板访问域名设成 domain 之前，确认它没有被启用中的 Web 服务子项或消息路由占着。
+//
+// 只有正方向时，"先给 Web 服务配上 a.example.com、再把面板域名也改成它"就绕了过去：
+// 两边都保存成功，此后访问这个域名落到哪一边取决于端口，而 Web 服务那一侧还会把
+// /api/* 转去别处——看起来就像面板坏了。只看启用中的：停用的子项不占监听，
+// 它日后要启用时会被正方向那道检查拦下。
+func checkPanelDomainUnclaimed(cfg *config.Config, domain string) error {
+	if cfg == nil || strings.TrimSpace(domain) == "" {
+		return nil
+	}
+	for _, ws := range cfg.WebServices {
+		if !ws.Enabled {
+			continue
+		}
+		for _, ch := range ws.Children {
+			if !ch.Enabled {
+				continue
+			}
+			for _, d := range ch.Domains {
+				if sameDomain(d, domain) {
+					return fmt.Errorf("域名 %s 已被 Web 服务「%s」使用，不能再作为面板的访问域名；请改用其他域名，或先停用那个子项",
+						domain, nameOrID(ws.Name, ws.ID))
+				}
+			}
+		}
+	}
+	if cfg.Webhook.Enabled && sameDomain(cfg.Webhook.Domain, domain) {
+		return fmt.Errorf("域名 %s 已被消息路由使用，不能再作为面板的访问域名；请改用其他域名", domain)
+	}
+	return nil
+}
+
 // checkPortDomainFree 检查 port 上 domain 是否已被别人声明。
 // skipServiceID 非空表示排除该 Web 服务父项（正在编辑它自己，它的旧域名不算冲突）；
 // skipWebhook 为真表示排除消息路由自己。

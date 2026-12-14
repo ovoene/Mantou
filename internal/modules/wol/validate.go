@@ -2,8 +2,11 @@ package wol
 
 import (
 	"fmt"
+	"net"
+	"strings"
 
 	"mantou/internal/config"
+	"mantou/internal/ipx"
 )
 
 // MaxIfaceNameLen 网卡名长度上限。Linux 的 IFNAMSIZ 是 16（含结尾 0），
@@ -93,4 +96,42 @@ func DisableInvalidDevices(devices []config.WOLDevice) []InvalidDevice {
 		}
 	}
 	return bad
+}
+
+// MaxHostLen 在线检测地址的长度上限（DNS 主机名的最大长度）。
+const MaxHostLen = 253
+
+// ValidateHost 校验在线检测用的设备地址（config.WOLDevice.Host）。留空合法：表示按 MAC 自动查找。
+//
+// 只接受内网地址：在线检测会定时向这个地址发 ICMP 回显与少量 TCP 连接，
+// 填一个公网地址就等于让面板每半分钟去敲一次别人的门。主机名在这里只校验字符，
+// 解析出的地址到探测时再判一次（见 resolveTarget）——名字指向哪里可能随时变。
+//
+// 它刻意**不并进 ValidateTarget**：那一组校验失败会让设备在加载期被禁用，
+// 而检测地址写错只影响状态显示，不该连唤醒一起停掉。
+func ValidateHost(host string) error {
+	if host == "" {
+		return nil
+	}
+	if len(host) > MaxHostLen {
+		return fmt.Errorf("设备地址过长（上限 %d 字符）", MaxHostLen)
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		if !ipx.IsLAN(ip) {
+			return fmt.Errorf("设备地址 %s 不是内网地址：在线检测只探测局域网设备", host)
+		}
+		return nil
+	}
+	for _, label := range strings.Split(strings.TrimSuffix(host, "."), ".") {
+		if label == "" || len(label) > 63 {
+			return fmt.Errorf("设备地址 %q 不是合法的 IP 或主机名", host)
+		}
+		for _, r := range label {
+			ok := r == '-' || r == '_' || (r >= '0' && r <= '9') || (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z')
+			if !ok {
+				return fmt.Errorf("设备地址 %q 不是合法的 IP 或主机名（不要带 http:// 或端口）", host)
+			}
+		}
+	}
+	return nil
 }

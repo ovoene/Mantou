@@ -117,32 +117,35 @@ func (s *Server) handleInitSetup(c *gin.Context) {
 		return
 	}
 	// 限流：面板暴露在网络中但尚未初始化时，防止被恶意抢注管理员账户。
-	if ok, retry := s.setupLimiter.Allowed(c.ClientIP()); !ok {
+	// 键与登录同口径按 limitIP 分桶（IPv6 取 /64，审计 L-03）：按整址计数时，
+	// 一个 IPv6 来源换个后缀就是一个全新的名额。
+	setupKey := limitIP(c.ClientIP())
+	if ok, retry := s.setupLimiter.Allowed(setupKey); !ok {
 		c.Header("Retry-After", strconv.Itoa(retry))
 		respondError(c, http.StatusTooManyRequests, "初始化尝试过于频繁，请稍后再试")
 		return
 	}
 	var req initSetupReq
 	if err := c.ShouldBindJSON(&req); err != nil {
-		s.setupLimiter.Fail(c.ClientIP())
+		s.setupLimiter.Fail(setupKey)
 		respondError(c, http.StatusBadRequest, "请求参数无效")
 		return
 	}
 	req.Username = strings.TrimSpace(req.Username)
 	if len(req.Username) < 3 {
-		s.setupLimiter.Fail(c.ClientIP())
+		s.setupLimiter.Fail(setupKey)
 		respondError(c, http.StatusBadRequest, "用户名至少 3 个字符")
 		return
 	}
 	// 上限与登录那侧的键长同源（maxLoginUserKeyLen）：这里存进去的值，
 	// 之后每次登录都要拿去拼限流键。两处用同一个数，就不会出现"存得进、登录时被截断"。
 	if len(req.Username) > maxLoginUserKeyLen {
-		s.setupLimiter.Fail(c.ClientIP())
+		s.setupLimiter.Fail(setupKey)
 		respondError(c, http.StatusBadRequest, fmt.Sprintf("用户名最多 %d 个字节", maxLoginUserKeyLen))
 		return
 	}
 	if len(req.Password) < minPasswordLen {
-		s.setupLimiter.Fail(c.ClientIP())
+		s.setupLimiter.Fail(setupKey)
 		respondError(c, http.StatusBadRequest, fmt.Sprintf("密码至少 %d 个字符", minPasswordLen))
 		return
 	}
@@ -150,7 +153,7 @@ func (s *Server) handleInitSetup(c *gin.Context) {
 	// 返回 ErrPasswordTooLong 而不是静默截断）。不拦的话，用户填一个长口令得到的是
 	// 一句"密码处理失败"的 500——看不出问题在长度上，而这是初始化流程，卡在这里就没有下一步。
 	if len(req.Password) > auth.MaxPasswordBytes {
-		s.setupLimiter.Fail(c.ClientIP())
+		s.setupLimiter.Fail(setupKey)
 		respondError(c, http.StatusBadRequest, fmt.Sprintf("密码最多 %d 个字节（超过的部分不会参与校验）", auth.MaxPasswordBytes))
 		return
 	}
@@ -186,7 +189,7 @@ func (s *Server) handleInitSetup(c *gin.Context) {
 		}
 	})
 	if err != nil {
-		s.setupLimiter.Fail(c.ClientIP())
+		s.setupLimiter.Fail(setupKey)
 		respondError(c, http.StatusInternalServerError, "保存配置失败")
 		return
 	}
@@ -261,7 +264,8 @@ func (s *Server) handleLogin(c *gin.Context) {
 	// 不分来源的兜底限速排在最前（审计 N-02，见 accountThrottle）。
 	// 近期成功登录过的来源与防火墙允许名单里的地址不受它约束（见 knownGoodSources）：
 	// 否则外面的人持续刷失败，就能让管理员自己也一直拿到 429。
-	if s.loginSourceTrusted(ip, ipKey, time.Now()) {
+	trusted := s.loginSourceTrusted(ip, ipKey, time.Now())
+	if trusted {
 		// 跳过全局闸；下面按来源的两道限流照常生效。
 	} else if ok, retry := s.accountGate.allow(time.Now()); !ok {
 		c.Header("Retry-After", strconv.Itoa(retry))
@@ -303,7 +307,20 @@ func (s *Server) handleLogin(c *gin.Context) {
 	// 这件事在代码上看得出来，避免日后被顺手改回 && 的形状。
 	userOK := subtle.ConstantTimeCompare(
 		[]byte(strings.TrimSpace(req.Username)), []byte(cfg.Auth.Username)) == 1
+	// 同时进行的 bcrypt 有上限（审计 R-03）：accountGate 只在失败**落账之后**才收紧，
+	// 分布式来源同时打进来的一批请求在第一条 bcrypt 算完之前全都能通过它，一起把 CPU 拉满。
+	// 受信来源（近期登录成功 / 允许名单）不排这个队，理由同上面跳过 accountGate。
+	if !trusted && !acquireLoginHash(c.Request.Context()) {
+		s.limiter.Release(ipKey)
+		s.limiter.Release(userKey)
+		c.Header("Retry-After", "2")
+		respondError(c, http.StatusTooManyRequests, "登录请求过多，请稍后再试")
+		return
+	}
 	passOK := auth.VerifyPassword(cfg.Auth.PasswordHash, req.Password)
+	if !trusted {
+		releaseLoginHash()
+	}
 	if !userOK || !passOK {
 		s.limiter.Fail(ipKey)
 		s.limiter.Fail(userKey)
@@ -328,7 +345,7 @@ func (s *Server) handleLogin(c *gin.Context) {
 	}
 
 	// 注册服务端会话状态（"关闭才退、刷新保活"的前提）。
-	s.sessions.add(token, cfg.Auth.Username, ttl)
+	s.sessions.addWithMeta(token, cfg.Auth.Username, ttl, sessionMeta{IP: ip, UserAgent: c.Request.UserAgent()})
 
 	// 会话 Cookie：不设置 Max-Age，浏览器/标签页关闭即失效（满足"关闭页面自动退出、下次须重新登录"）。
 	// JWT 自身仍带 SessionHours 的服务端有效期作为兜底——即便浏览器一直开着，超过该时长也会失效。

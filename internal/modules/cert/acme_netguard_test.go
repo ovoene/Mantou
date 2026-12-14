@@ -212,3 +212,26 @@ func TestACMEDirectoryBlockedMatchesNetguard(t *testing.T) {
 		})
 	}
 }
+
+// 审计 S-03：内网防护关着时，ACME 出站也要无条件拦链路本地（云元数据端点）。
+func TestACMETransportBlocksLinkLocalWhenUnguarded(t *testing.T) {
+	i := &acmeIssuer{log: logx.New(logx.Options{})}
+	tr := i.newACMETransport("https://169.254.169.254/directory", false)
+	defer tr.CloseIdleConnections()
+	resp, err := (&http.Client{Transport: tr}).Get("http://169.254.169.254/latest/meta-data/")
+	if err == nil {
+		resp.Body.Close()
+		t.Fatal("防护关闭时也不应连到链路本地地址")
+	}
+	if !errors.Is(err, netguard.ErrLinkLocalBlocked) {
+		t.Fatalf("应被链路本地拦截挡下，实际 %v", err)
+	}
+	// 经代理那一支：代理选择函数本身也要拒绝链路本地目标。
+	req, _ := http.NewRequest(http.MethodGet, "http://[fe80::1]/x", nil)
+	if _, err := acmeProxyBlockingLinkLocal(req); !errors.Is(err, netguard.ErrLinkLocalBlocked) {
+		t.Fatalf("代理选择应拒绝链路本地目标，实际 %v", err)
+	}
+	if _, err := acmeProxyBlockingLinkLocal(&http.Request{URL: &url.URL{Scheme: "https", Host: "192.168.1.10"}}); err != nil {
+		t.Fatalf("内网 CA 不应被拦：%v", err)
+	}
+}

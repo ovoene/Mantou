@@ -141,6 +141,12 @@ func productionGoFiles(t *testing.T) []goFile {
 			if name := d.Name(); name[0] == '.' || name[0] == '_' || skipDir[name] {
 				return fs.SkipDir
 			}
+			// 自带 go.mod 的子目录是另一个模块，`go build ./...` 同样不会进去
+			// （如本地专用、不进仓库的 tools/publisher 打包工具）。它的代码进不了面板二进制，
+			// 按面板的规则去查它只会查出与面板无关的违规。
+			if _, statErr := os.Stat(filepath.Join(path, "go.mod")); statErr == nil {
+				return fs.SkipDir
+			}
 			return nil
 		}
 		if !strings.HasSuffix(d.Name(), ".go") || strings.HasSuffix(d.Name(), "_test.go") {

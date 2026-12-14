@@ -96,6 +96,13 @@ type Module struct {
 	cancel context.CancelFunc // 当前调度代的取消函数
 	sig    string             // 当前调度代所依据的设备签名，见 schedulingSig；与 cancel 同生共死
 	wg     sync.WaitGroup     // 当前调度代的协程
+
+	// 在线检测（见 presence.go）。与调度代分开：调度代随设备的定时设置变化而重建，
+	// 在线检测只有一条常驻循环，第一次 Reload 时启动、Close 时停止，设备清单变了只是
+	// 让它马上探一轮——不必为改了一台设备的地址把所有设备的状态清空重来。
+	pres       *presence
+	presCancel context.CancelFunc
+	presWG     sync.WaitGroup
 }
 
 // schedulingSig 返回设备清单中「影响调度」的那一部分的签名，用于判断能否保留当前调度代。
@@ -170,7 +177,7 @@ func schedulingSig(devices []config.WOLDevice) string {
 
 // New 创建 WOL 模块。
 func New(log *logx.Logger, stats StatsWriter) *Module {
-	return &Module{log: log, stats: stats}
+	return &Module{log: log, stats: stats, pres: newPresence()}
 }
 
 // Name 实现 module.Module。
@@ -186,6 +193,23 @@ func (m *Module) Reload(cfg *config.Config) error {
 	m.mu.Lock()
 	m.devices = append([]config.WOLDevice(nil), cfg.WOLDevices...)
 	closed := m.closed
+	m.mu.Unlock()
+
+	// 在线检测：对齐状态表；有新设备或地址变化时马上探一轮。放在下面那条「调度未变」
+	// 捷径之前——只改了检测地址的保存，调度签名恰好不变，不能因此被跳过。
+	if !closed {
+		if m.pres.sync(cfg.WOLDevices) {
+			m.pres.signal()
+		}
+		if m.presCancel == nil {
+			pctx, pcancel := context.WithCancel(context.Background())
+			m.presCancel = pcancel
+			m.presWG.Add(1)
+			go m.presenceLoop(pctx)
+		}
+	}
+
+	m.mu.Lock()
 	// 调度相关字段一字未变：保留当前这一代协程，直接返回（原因见 schedulingSig）。
 	// 设备清单已经更新完，Status() 与下一次比较都用新值——被保留的只是协程，不是数据。
 	//
@@ -243,6 +267,11 @@ func (m *Module) Close() error {
 		c()
 	}
 	m.wg.Wait()
+	if m.presCancel != nil {
+		m.presCancel()
+		m.presCancel = nil
+	}
+	m.presWG.Wait()
 	return nil
 }
 
@@ -1145,6 +1174,9 @@ func (m *Module) fireScheduled(ctx context.Context, d config.WOLDevice, burst in
 	}
 	if lastErr != nil {
 		result = "失败: " + lastErr.Error()
+	}
+	if sent > 0 {
+		m.NoteWake(d.ID)
 	}
 	if m.stats != nil {
 		// 设备在这一拍执行期间被删掉了也无所谓：统计库里那条键会在下次删除时被

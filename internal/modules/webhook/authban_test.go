@@ -1,8 +1,10 @@
 package webhook
 
 import (
+	"fmt"
 	"net/http"
 	"testing"
+	"time"
 
 	"mantou/internal/config"
 )
@@ -20,5 +22,40 @@ func TestAuthBanAfterRepeatedFailures(t *testing.T) {
 	}
 	if code, _ := h.post(t, "/hook", "{}"); code != http.StatusTooManyRequests {
 		t.Fatalf("达到阈值后应 429，实际 %d", code)
+	}
+}
+
+// 审计 L-03：表满时不能整表清空——那会把生效中的封禁一起解除。
+func TestAuthBanFullTableKeepsActiveBans(t *testing.T) {
+	var b authBan
+	now := time.Now()
+	for i := 0; i < authBanThreshold; i++ {
+		b.fail("attacker", now)
+	}
+	if !b.blocked("attacker", now) {
+		t.Fatal("达到阈值后应当被封禁")
+	}
+	// 用海量来源各猜错一次把表填满，再多来一些。
+	for i := 0; i < authBanMaxEntries+100; i++ {
+		b.fail(fmt.Sprintf("src-%d", i), now)
+	}
+	if !b.blocked("attacker", now) {
+		t.Fatal("表满之后生效中的封禁被解除了")
+	}
+	if n := len(b.entries); n > authBanMaxEntries {
+		t.Fatalf("条目数 %d 超出上限", n)
+	}
+}
+
+// 封禁过期后校验成功，记录应当被回收。
+func TestAuthBanOKClearsExpiredBan(t *testing.T) {
+	var b authBan
+	past := time.Now().Add(-2 * authBanFor)
+	for i := 0; i < authBanThreshold; i++ {
+		b.fail("x", past)
+	}
+	b.ok("x")
+	if _, ok := b.entries["x"]; ok {
+		t.Fatal("封禁已过期的记录在校验成功后应被删除")
 	}
 }

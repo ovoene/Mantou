@@ -196,11 +196,14 @@ type Auth struct {
 	// + 服务端宽限那条路（见 server 包的 sessionGrace），几秒内即失效；只有信标
 	// 根本发不出去的情况（崩溃、强杀、断电、拔网线）才轮到这个闲置超时收尾。
 	SessionIdleMinutes int    `json:"sessionIdleMinutes"`
-	JWTSecret          string `json:"jwtSecret"`        // 会话签名密钥（首次启动随机生成）
-	TwoFA              TwoFA  `json:"twoFA"`            // 预留 TOTP 二次验证
-	Initialized        bool   `json:"initialized"`      // 是否已完成初始化向导
-	LoginMaxFails      int    `json:"loginMaxFails"`    // 登录失败次数上限；达到后锁定账户（≤0 表示不限制）
-	LoginLockMinutes   int    `json:"loginLockMinutes"` // 锁定持续时间（分钟），到期自动解锁
+	JWTSecret          string `json:"jwtSecret"`   // 会话签名密钥（首次启动随机生成）
+	TwoFA              TwoFA  `json:"twoFA"`       // 预留 TOTP 二次验证
+	Initialized        bool   `json:"initialized"` // 是否已完成初始化向导
+	// LoginMaxFails 同一来源（IPv4 整址 / IPv6 按 /64）连续登录失败多少次后锁定**该来源**（≤0 表示不限制）。
+	// 锁的不是账户：按账户锁定会让任何人故意输错几次就把管理员关在门外。跨来源的分布式猜测
+	// 由另一道不分来源、也关不掉的全局限速兜底（见 server.accountThrottle）。
+	LoginMaxFails    int `json:"loginMaxFails"`
+	LoginLockMinutes int `json:"loginLockMinutes"` // 来源锁定持续时间（分钟），到期自动解锁
 }
 
 // TwoFA 预留的 TOTP 配置（本期不实现界面）。
@@ -564,6 +567,9 @@ type Appearance struct {
 	Card       AppearanceCard       `json:"card"`
 	Font       AppearanceFont       `json:"font"`
 	Layout     AppearanceLayout     `json:"layout"`
+	// Mascot 吉祥物形象：cat/dog/bunny/panda/chick（见 server.validMascots）。
+	// 老配置里没有这个字段，读出来是空串，前端按默认的小猫咪显示。
+	Mascot string `json:"mascot"`
 }
 
 // AppearanceColors 主题色。
@@ -722,7 +728,13 @@ type WebService struct {
 	IPFamily string `json:"ipFamily"` // 监听地址族：v4=仅IPv4 / v6=仅IPv6 / both=双栈(默认)
 	// ProbeInterval 主动探测间隔（秒）：作用于该父项下所有子项的后端可达性探测周期。
 	// 默认 60；≤0 表示使用默认；过低（<5）会被夹到 5，避免探测过于频繁。
-	ProbeInterval int        `json:"probeInterval"`
+	ProbeInterval int `json:"probeInterval"`
+	// ProbeDisabled 关闭本父项下全部子项的后端主动探测。与子项上的同名开关是"与"的关系：
+	// 一个子项真正被探测，要父项与它自己都没关（见 WebChild.ProbeEnabledUnder）。
+	//
+	// 存"关"而不是存"开"：零值必须等于升级前的行为（一律探测）。旧配置、旧备份、
+	// 直接调接口不带这个字段的脚本，读进来都是 false，也就照旧探测，不需要迁移。
+	ProbeDisabled bool       `json:"probeDisabled"`
 	Children      []WebChild `json:"children"` // 子项规则
 
 	// ---- 以下为旧版扁平字段，仅用于从旧配置迁移；迁移后清空，omitempty 不再落盘 ----
@@ -744,11 +756,23 @@ type WebService struct {
 // WebChild 是「子项」规则：一个前端地址集合（域名/IP）到一类后端的映射，
 // 归属于某个父项（共享父项的端口与地址族）。可单独启停并附带备注。
 type WebChild struct {
-	ID            string            `json:"id"`
-	Enabled       bool              `json:"enabled"`
-	Note          string            `json:"note"`    // 备注
-	Domains       []string          `json:"domains"` // 前端地址（域名/IP）；留空=该端口的默认站点
-	Type          string            `json:"type"`    // proxy/static/redirect
+	ID      string `json:"id"`
+	Enabled bool   `json:"enabled"`
+	// ProbeDisabled 单独关闭本子项的后端主动探测（父项的探测开着时才有意义，见 ProbeEnabledUnder）。
+	// 与 WebService.ProbeDisabled 一样存"关"，零值即升级前的行为。
+	ProbeDisabled bool     `json:"probeDisabled"`
+	Note          string   `json:"note"`    // 备注
+	Domains       []string `json:"domains"` // 前端地址（域名/IP）；留空=该端口的默认站点
+	// EntryPath 个性路径（入口路径），形如 "/abc123"；空串表示没有。
+	//
+	// 它**不参与路由**：请求仍只按 Domains 分流到本子项，路径原样交给后端。它服务的是
+	// 「后端自己藏了一个入口」的那类服务（Passw 的 secret_gate_path 即是）：
+	//   - 主动探测改为请求「上游 + EntryPath」——那类后端对入口以外的一切路径都回伪装 404，
+	//     探 "/" 只会得到一个永远是红的「访问错误 (404)」；
+	//   - 面板列表里的前端地址链接带上它，点开即是入口。
+	// 只对反向代理子项生效。保存期规范成以 "/" 开头（见 server.normalizeWebService）。
+	EntryPath     string            `json:"entryPath"`
+	Type          string            `json:"type"` // proxy/static/redirect
 	Upstreams     []WebUpstream     `json:"upstreams"`
 	LB            string            `json:"lb"` // roundrobin/iphash
 	Static        WebStatic         `json:"static"`
@@ -785,6 +809,15 @@ type WebChild struct {
 	// "强制 HTTPS"与 HSTS 要不要生效。只有该子项确实挂在外层 TLS 终结代理
 	// （Cloudflare、nginx 等）后面时才应打开。
 	TrustProxyHeaders bool `json:"trustProxyHeaders"`
+}
+
+// ProbeEnabledUnder 报告本子项在父项 ws 之下是否要做后端主动探测：父项与子项的探测开关都开着。
+//
+// 父项关了探测，子项一律不探，子项自己的开关不起作用——界面上子项的开关此时也是灰的、
+// 拨不动（见 WebServices.vue）。判定只写在这一处：运行期决定探不探、面板显示"探测已关闭"，
+// 用的都是它，两边不会各说各的。
+func (c WebChild) ProbeEnabledUnder(ws WebService) bool {
+	return !ws.ProbeDisabled && !c.ProbeDisabled
 }
 
 // IsProxy 报告这个子项是否走反向代理（即会去拨 Upstreams 里的地址）。
@@ -965,9 +998,13 @@ type WOLDevice struct {
 	// 任何设备（魔术包是二层广播，跨路由不转发），又会把目标设备的 MAC 泄露给容器对端
 	// 或同机房邻居。显式指定则原样尊重，包括「就是要用这一张」的场景。
 	// 详见 wol.selectTargets。
-	Interface string      `json:"interface"`
-	Note      string      `json:"note"`
-	Schedule  WOLSchedule `json:"schedule"` // 定时唤醒
+	Interface string `json:"interface"`
+	// Host 用于在线检测的设备地址（内网 IP 或主机名）。留空时按 MAC 从本机 ARP 表查找
+	// （Linux / Windows 支持）；查不到就不显示在线状态。只探测内网地址，见 wol.ValidateHost。
+	// 它不参与发包：魔术包始终按 MAC + 广播地址发送，所以填错只影响状态显示。
+	Host     string      `json:"host"`
+	Note     string      `json:"note"`
+	Schedule WOLSchedule `json:"schedule"` // 定时唤醒
 
 	// 列表上的「最近唤醒」与「唤醒次数」不在这里：它们只在内存里（见 internal/runstats）。
 	// 「时间范围」模式最快 1 秒一拍，每拍都要推进这几个数——放在配置条目上就意味着

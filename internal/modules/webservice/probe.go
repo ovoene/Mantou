@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"reflect"
 	"strings"
 	"sync"
 	"time"
@@ -56,81 +57,123 @@ const probeConcurrency = 8
 // probeTarget 描述一个待主动探测的子项后端，字段按模式取用其一。
 type probeTarget struct {
 	childID   string
-	typ       string        // proxy / static / redirect
-	upstreams []string      // 反代：上游 URL 列表（任一可达即视为正常）
-	insecure  bool          // 反代：忽略后端 TLS 证书校验
-	root      string        // 静态：本地根目录
-	target    string        // 重定向：目标 URL
-	interval  time.Duration // 该子项所属父项的探测间隔（作用于其下全部子项）
+	typ       string   // proxy / static / redirect
+	upstreams []string // 反代：上游 URL 列表（任一可达即视为正常）
+	insecure  bool     // 反代：忽略后端 TLS 证书校验
+	// 以下三项让反代探测与真实转发出去的请求长得一样（见 probeRequest）：
+	entryPath string            // 反代：个性路径，拼在上游路径之后；空串探 "/"
+	host      string            // 反代：开了「透传原始 Host」时取第一个前端域名，空串用上游自己的 Host
+	headers   map[string]string // 反代：子项配置的自定义请求头（真实转发时也会带上）
+	root      string            // 静态：本地根目录
+	target    string            // 重定向：目标 URL
+	interval  time.Duration     // 该子项所属父项的探测间隔（作用于其下全部子项）
 	// service 子项展示名（"父项 / 子项" 格式），用于探测日志的「后端 X 连接正常/访问错误」文案。
 	service string
 }
 
-// refreshProbeTargets 依据当前启用子项重建主动探测目标清单（反代/静态/重定向 三种模式）。
-// 每个目标的探测间隔取「其所属父项」的 probeInterval（作用于该父项下全部子项）；
-// 同时重置探测调度表（probeNext），使父项间隔的变更在下次 sweep 立即生效。
-// 仅纳入「已配置后端链接」的子项，避免对未配置上游/根目录/目标的子项误报「访问错误」。
-// 同时清理 linkLogState 中已删除子项的条目，保证内存随子项数有界。
-func (m *Module) refreshProbeTargets(groups map[string]*wsGroup) {
+// refreshProbeTargets 依据当前启用子项重建主动探测目标清单（反代/静态/重定向 三种模式），
+// 返回是否有目标新增、删除或变化。
+//
+// 每个目标的探测间隔取「其所属父项」的 probeInterval（作用于该父项下全部子项）。
+// 仅纳入「已配置后端链接」且开着探测的子项：未配置上游/根目录/目标的子项探了只会误报
+// 「访问错误」；关了探测的子项（父项或它自己关了，见 config.WebChild.ProbeEnabledUnder）
+// 一律不探，并把它留下的链接状态清掉——否则界面上会一直挂着关掉之前最后那次的结果，
+// 看起来像还在探。
+//
+// 调度表（probeNext）只动变了的那几条：新出现或配置变了的目标删掉排期，下一次 sweep 立即探
+// （父项间隔的改动也由此生效）；没变的照旧按原来的期。原先每次都整张重置，于是任何一次
+// 保存——哪怕只是改了个主题色——都会把全部后端立刻重探一遍。
+//
+// 调用方须持 m.mu（probeSweep 在 m.mu 下读 probeTargets）。
+func (m *Module) refreshProbeTargets(groups map[string]*wsGroup) bool {
 	targets := make([]probeTarget, 0, 8)
-	present := make(map[string]bool, 8)
+	probed := make(map[string]bool, 8)
 	for _, g := range groups {
 		for _, b := range g.bindings {
-			ch := b.child
-			present[ch.ID] = true
-			pt := probeTarget{childID: ch.ID, typ: ch.Type, interval: b.probeInterval, service: b.service}
-			switch ch.Type {
-			case "proxy":
-				for _, up := range ch.Upstreams {
-					if strings.TrimSpace(up.URL) != "" {
-						pt.upstreams = append(pt.upstreams, up.URL)
-					}
-				}
-				if len(pt.upstreams) == 0 {
-					continue // 无可用上游，不探测
-				}
-				pt.insecure = ch.Proxy.InsecureSkipVerify
-			case "static":
-				if strings.TrimSpace(ch.Static.Root) == "" {
-					continue // 未配置根目录，不探测
-				}
-				pt.root = ch.Static.Root
-			case "redirect":
-				if strings.TrimSpace(ch.Redirect.Target) == "" {
-					continue // 未配置目标，不探测
-				}
-				pt.target = ch.Redirect.Target
-			default:
+			if b.noProbe {
+				continue
+			}
+			pt, ok := buildProbeTarget(b)
+			if !ok {
 				continue
 			}
 			targets = append(targets, pt)
+			probed[pt.childID] = true
 		}
 	}
-	m.probeTargets = targets
-	// 重置调度表：父项间隔变更后，下次 sweep 会以新间隔重新排期（已删除子项的调度项也随之清除，内存有界）。
+
+	prev := make(map[string]probeTarget, len(m.probeTargets))
+	for _, t := range m.probeTargets {
+		prev[t.childID] = t
+	}
+	changed := len(prev) != len(targets)
 	m.probeMu.Lock()
-	m.probeNext = make(map[string]time.Time, len(targets))
+	for _, t := range targets {
+		if old, ok := prev[t.childID]; !ok || !reflect.DeepEqual(old, t) {
+			delete(m.probeNext, t.childID)
+			changed = true
+		}
+	}
+	for id := range m.probeNext {
+		if !probed[id] {
+			delete(m.probeNext, id)
+		}
+	}
 	m.probeMu.Unlock()
-	// 清理 linkLogState 中已删除子项的条目（与 linkStatus 的 pruneLinkStatus 同样的内存有界保证）。
+	m.probeTargets = targets
+
+	// 不再探测的子项（删掉的、停用的、关了探测的）：链接状态与日志去重表一并清掉。
+	// probed 同时交给 probeAndRecord 核对——这一刻还在路上的那次探测，结果不该再写回来。
 	m.statMu.Lock()
+	m.probed = probed
+	for id := range m.linkStatus {
+		if !probed[id] {
+			delete(m.linkStatus, id)
+		}
+	}
 	for id := range m.linkLogState {
-		if !present[id] {
+		if !probed[id] {
 			delete(m.linkLogState, id)
 		}
 	}
 	m.statMu.Unlock()
+	return changed
 }
 
-// pruneLinkStatus 删除不再存在的子项的链接状态，避免长期增删/启停子项后
-// linkStatus 映射无限累计陈旧条目（探测内存随子项数有界的关键一环）。
-func (m *Module) pruneLinkStatus(present map[string]bool) {
-	m.statMu.Lock()
-	defer m.statMu.Unlock()
-	for id := range m.linkStatus {
-		if !present[id] {
-			delete(m.linkStatus, id)
+// buildProbeTarget 把一个子项绑定换成探测目标；没配后端链接（探了只会误报）的返回 false。
+func buildProbeTarget(b childBinding) (probeTarget, bool) {
+	ch := b.child
+	pt := probeTarget{childID: ch.ID, typ: ch.Type, interval: b.probeInterval, service: b.service}
+	switch ch.Type {
+	case "proxy":
+		for _, up := range ch.Upstreams {
+			if strings.TrimSpace(up.URL) != "" {
+				pt.upstreams = append(pt.upstreams, up.URL)
+			}
 		}
+		if len(pt.upstreams) == 0 {
+			return pt, false // 无可用上游，不探测
+		}
+		pt.insecure = ch.Proxy.InsecureSkipVerify
+		pt.entryPath = ch.EntryPath
+		pt.headers = ch.Headers
+		if ch.Proxy.PreserveHost {
+			pt.host = probeHost(ch.Domains)
+		}
+	case "static":
+		if strings.TrimSpace(ch.Static.Root) == "" {
+			return pt, false // 未配置根目录，不探测
+		}
+		pt.root = ch.Static.Root
+	case "redirect":
+		if strings.TrimSpace(ch.Redirect.Target) == "" {
+			return pt, false // 未配置目标，不探测
+		}
+		pt.target = ch.Redirect.Target
+	default:
+		return pt, false
 	}
+	return pt, true
 }
 
 // runProbe 调度各子项的主动探测：启动即全量探测一次，之后由 probeSweep 按各子项所属父项的
@@ -210,16 +253,18 @@ func probeReasonClass(errMsg string, status int) string {
 // 界面上那几个子项的后端状态停在旧值，看起来像探测不工作了。各子项的探测之间没有任何
 // 共享状态（两个 HTTP 客户端只读复用，结果写入各自的 childID 条目），并发是安全的。
 func (m *Module) probeSweep(now time.Time) {
-	m.mu.Lock()
-	targets := make([]probeTarget, len(m.probeTargets))
-	copy(targets, m.probeTargets)
-	m.mu.Unlock()
-
 	// 先在一次加锁里把到期的挑出来并排下一次的期，再去探。
 	// 排期用的是 sweep 起点那个 now（调度的时钟），与结果时间戳不是一回事，见 probeAndRecord。
-	due := make([]probeTarget, 0, len(targets))
+	//
+	// 读清单与排期必须在同一段 m.mu 里（锁序 m.mu → probeMu，与 refreshProbeTargets 一致）。
+	// 分成两段的话，一次 Reload 恰好落在两段之间，这一轮就会拿刷新前的旧清单，把
+	// refreshProbeTargets 刚为改动目标清掉的排期按旧间隔又写回去；Reload 随后踢来的那一轮
+	// 看到"还没到期"就跳过——新改的探测间隔、刚换的上游、刚重新打开的探测，都要白等一个旧周期
+	// （最长 300 秒）才生效。
+	m.mu.Lock()
+	due := make([]probeTarget, 0, len(m.probeTargets))
 	m.probeMu.Lock()
-	for _, t := range targets {
+	for _, t := range m.probeTargets {
 		if nt, ok := m.probeNext[t.childID]; ok && !now.After(nt) {
 			continue // 该子项所属父项的探测间隔未到，跳过
 		}
@@ -227,6 +272,7 @@ func (m *Module) probeSweep(now time.Time) {
 		due = append(due, t)
 	}
 	m.probeMu.Unlock()
+	m.mu.Unlock()
 
 	switch len(due) {
 	case 0:
@@ -263,6 +309,12 @@ func (m *Module) probeAndRecord(t probeTarget) {
 	ok, status, errMsg := m.probeOne(t)
 	ts := time.Now().UnixMilli()
 	m.statMu.Lock()
+	// 探的这一会儿里，这个子项可能刚被关了探测（或删掉、停用）：refreshProbeTargets 已经把它的
+	// 状态清掉，这次结果再写回去，界面上就又冒出一条"关掉之后"的探测结果。
+	if !m.probed[t.childID] {
+		m.statMu.Unlock()
+		return
+	}
 	st := m.linkStatus[t.childID]
 	if ok {
 		st.LastOK = ts // 成功：仅刷新 LastOK；即便曾有失败记录，LastOK 更新后 UI 判定为「正常」
@@ -325,8 +377,20 @@ func (m *Module) probeOne(t probeTarget) (ok bool, status int, errMsg string) {
 	case "redirect":
 		return m.probeRedirect(t.target)
 	default: // proxy
-		return m.probeProxy(t.upstreams, t.insecure)
+		return m.probeProxy(t)
 	}
+}
+
+// probeHost 「透传原始 Host」开着时探测该带的 Host：第一个非空前端域名。
+// 一个都没填（默认站点）时返回空串，退回上游自己的 Host——那种子项接的是任意 Host，
+// 没有哪个值比上游地址更能代表真实访客。
+func probeHost(domains []string) string {
+	for _, d := range domains {
+		if d = routeKey(d); d != "" {
+			return d
+		}
+	}
+	return ""
 }
 
 // probeProxy 对反代上游逐个发起轻量 HTTP GET（**每个上游各 3s 超时**）：任一上游返回 <400 即视为可达；
@@ -341,13 +405,13 @@ func (m *Module) probeOne(t probeTarget) (ok bool, status int, errMsg string) {
 // 另一半在客户端上：m.probeClient 的 Timeout 同样是 probeTimeout，因此单个上游的总耗时
 // 由两道同值的闸共同兜着，最坏情形下整个子项的探测约 3s × 上游数——够长，所以调用方
 // （probeSweep）不再串行跑各子项，见那里的说明。
-func (m *Module) probeProxy(upstreams []string, insecure bool) (ok bool, status int, errMsg string) {
-	if len(upstreams) == 0 {
+func (m *Module) probeProxy(t probeTarget) (ok bool, status int, errMsg string) {
+	if len(t.upstreams) == 0 {
 		return false, 0, "未配置上游"
 	}
-	client := m.probeClient(insecure)
-	for _, u := range upstreams {
-		got, code, err := probeUpstream(client, u)
+	client := m.probeClient(t.insecure)
+	for _, u := range t.upstreams {
+		got, code, err := probeUpstream(client, u, t)
 		if got {
 			return true, code, ""
 		}
@@ -371,20 +435,102 @@ func (m *Module) probeProxy(upstreams []string, insecure bool) (ok bool, status 
 // 单独一个函数是为了让那句 defer cancel() 落在**每个上游各自**的作用域里：
 // 写在 for 循环体内的 defer 要等整个函数返回才执行，攒着的 ctx 与它们的定时器
 // 会一直活到最后一个上游探完。
-func probeUpstream(client *http.Client, u string) (ok bool, status int, errMsg string) {
+//
+// 3xx 算可达：探测客户端不跟随跳转（见 newProbeClient），后端回了跳转就说明它活着、
+// 并且认得这个请求。Passw 的入口路径命中时正是 302 + Set-Cookie。
+func probeUpstream(client *http.Client, u string, t probeTarget) (ok bool, status int, errMsg string) {
 	ctx, cancel := context.WithTimeout(context.Background(), probeTimeout)
 	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+	req, err := probeRequest(ctx, u, t)
 	if err != nil {
-		return false, 0, err.Error()
+		// 构造失败的文案里也可能带着拼好的 URL：同样脱敏（没有 req 可比整段，按子串换）。
+		return false, 0, redactEntryPath(err.Error(), nil, t.entryPath)
 	}
-	req.Header.Set("User-Agent", "mantou-health-probe")
 	resp, err := client.Do(req)
 	if err != nil {
-		return false, 0, err.Error()
+		return false, 0, redactEntryPath(err.Error(), req.URL, t.entryPath)
 	}
 	resp.Body.Close()
 	return resp.StatusCode < 400, resp.StatusCode, ""
+}
+
+// entryPathMask 日志与面板里代替真实个性路径的占位。
+const entryPathMask = "/<个性路径>"
+
+// redactEntryPath 把错误文案里的个性路径换成占位。
+//
+// client.Do 的错误是 *url.Error，文案形如 `Get "http://10.0.0.2:8788/<入口>": dial tcp …`，
+// 整段 URL 原样在里面。而这句话会进两个地方：程序日志（落盘、会被导出排障）与子项日志的
+// 「后端状态」列。个性路径对 Passw 这类后端就是隐藏入口本身——Passw 自己在日志里把它
+// 一律脱敏成 <gate>，不能让 Mantou 这一侧把它原样写出去。
+//
+// 换的是整段 URL 而不是单独找路径子串：个性路径可以很短（"/a"），按子串替换会把
+// 错误文案里别处碰巧相同的片段也换掉。url.Error 里的 URL 就是 req.URL.String()
+// （没有口令时 stripPassword 原样返回），所以整段匹配是准的；万一没匹配上（将来标准库
+// 改了文案格式），再退一步按子串换，宁可误伤措辞也不漏出入口。
+//
+// 占位在字符串层面拼，不经 url.URL.String()：那会把占位里的中文与尖括号转义成 %XX。
+// 也只在「主机之后」那一截里找个性路径——"http://10.0.0.2/10.0.0.2" 这种个性路径，
+// 在整串里先碰到的是 "//10.0.0.2" 里的那一个。
+func redactEntryPath(msg string, u *url.URL, entryPath string) string {
+	if entryPath == "" {
+		return msg
+	}
+	if u == nil {
+		return strings.ReplaceAll(msg, entryPath, entryPathMask)
+	}
+	full := u.String()
+	if strings.Contains(msg, full) {
+		cut := len(u.Scheme) + len("://")
+		if i := strings.IndexByte(full[min(cut, len(full)):], '/'); i >= 0 {
+			cut += i
+		} else {
+			cut = len(full)
+		}
+		shown := full[:cut] + strings.Replace(full[cut:], entryPath, entryPathMask, 1)
+		return strings.ReplaceAll(msg, full, shown)
+	}
+	return strings.ReplaceAll(msg, entryPath, entryPathMask)
+}
+
+// probeRequest 构造对一个上游的探测请求，尽量与真实转发（handler.go 的 Rewrite）一致：
+//
+//   - 路径：上游 URL 自带路径时与个性路径拼接（与 Rewrite 里 singleJoin 同一口径），
+//     否则就是个性路径本身；都没有时探上游 URL 原样（通常是 "/"）。
+//     查询串沿用上游 URL 里写的那份。
+//   - Host：开了「透传原始 Host」时用前端域名。真实访客到达后端时带的就是它，
+//     而后端常按 Host 做白名单（Passw 默认禁止 IP 直连）——探测拿上游 IP 当 Host 去敲，
+//     得到的拒绝与真实流量毫无关系。
+//   - 自定义请求头：真实转发会带，后端可能凭它鉴权，探测不带就会拿到一个假的 401/403。
+//
+// 刻意**不**带 X-Forwarded-*：探测没有"原始客户端"可言，凭空编一个只会让后端的
+// 访问日志与来源判定多出一条假记录。
+func probeRequest(ctx context.Context, raw string, t probeTarget) (*http.Request, error) {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return nil, err
+	}
+	if t.entryPath != "" {
+		if u.Path != "" && u.Path != "/" {
+			u.Path = singleJoin(u.Path, t.entryPath)
+		} else {
+			u.Path = t.entryPath
+		}
+		u.RawPath = ""
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
+	if err != nil {
+		return nil, err
+	}
+	for k, v := range t.headers {
+		req.Header.Set(k, v)
+	}
+	// User-Agent 写在自定义头之后：探测请求在后端日志里必须认得出来，不让配置盖掉。
+	req.Header.Set("User-Agent", "mantou-health-probe")
+	if t.host != "" {
+		req.Host = t.host
+	}
+	return req, nil
 }
 
 // probeStatic 静态站点：本地根目录可 stat 即视为可达；失败时返回 os.Stat 的错误信息。

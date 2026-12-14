@@ -79,6 +79,13 @@ const (
 	aadNotifyURL    = "notify.target.url"
 	aadNotifySecret = "notify.target.secret"
 	aadNotifyHeader = "notify.target.header"
+	// Web 服务（反向代理）子项的两类字段。
+	//
+	// aadWebEntryPath 个性路径：Passw 这类后端把真实入口藏在一个随机路径后面，
+	//   入口以外的请求一律伪装 404——这个路径就是它唯一的"隐身"凭据，泄露等于站点现形。
+	// aadWebHeader 转发给后端的自定义请求头值，常见形态是 Authorization: Bearer …、X-Api-Key。
+	aadWebEntryPath = "webservice.child.entryPath"
+	aadWebHeader    = "webservice.child.header"
 )
 
 // errMasterKeyMissing 密钥文件不存在（且未要求生成）。
@@ -277,6 +284,25 @@ func walkSecrets(cfg *Config, fn func(value, aad string) (string, error)) error 
 				return fmt.Errorf("通知目标 %s 的请求头 %s: %w", label, k, err)
 			}
 			t.Headers[k] = next
+		}
+	}
+	// Web 服务子项：个性路径与自定义请求头。依赖 configForDisk 已经复制过子项切片与
+	// Headers map（见 state.go），否则加密会改到内存里那份。
+	for i := range cfg.WebServices {
+		ws := &cfg.WebServices[i]
+		for j := range ws.Children {
+			ch := &ws.Children[j]
+			label := "Web 服务 " + itemLabel(ws.Name, ws.ID) + " 的子项 " + itemLabel(ch.Note, ch.ID)
+			if err := apply(&ch.EntryPath, aadWebEntryPath, label+" 的个性路径"); err != nil {
+				return err
+			}
+			for k, v := range ch.Headers {
+				next, err := fn(v, aadWebHeader)
+				if err != nil {
+					return fmt.Errorf("%s 的请求头 %s: %w", label, k, err)
+				}
+				ch.Headers[k] = next
+			}
 		}
 	}
 	return nil

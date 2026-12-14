@@ -49,3 +49,17 @@ func TestDialControlNilPanelPort(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// 审计 S-03：转发目标解析到链路本地（云元数据端点）时，无论端口、无论是否设了面板端口都拒绝。
+func TestDialControlBlocksLinkLocal(t *testing.T) {
+	r := newRunner(config.ForwardRule{Name: "r", TargetHost: "meta.example.test", TargetPort: 80},
+		logx.New(logx.Options{}), &connGate{})
+	for _, addr := range []string{"169.254.169.254:80", "[fe80::1]:80", "[fe80::1%eth0]:443"} {
+		if err := r.dialControl("tcp", addr, nil); err == nil {
+			t.Errorf("%s 应被拦下", addr)
+		}
+	}
+	if err := r.dialControl("tcp", "192.168.1.10:8080", nil); err != nil {
+		t.Errorf("内网目标不应被拦：%v", err)
+	}
+}

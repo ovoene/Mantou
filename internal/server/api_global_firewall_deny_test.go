@@ -357,3 +357,21 @@ func TestDenyBanSingleWorksWithoutFirewall(t *testing.T) {
 		t.Fatalf("名单里应有 203.0.113.41，实际 %v", denyListOf(s))
 	}
 }
+
+// 审计 R-02 之后，IPv6 来源按 /64 封禁、列表上显示 "前缀::/64"。
+// 用户对这一行点"加入拒绝名单"或"解除封禁"时传回的就是这个写法，两条路都必须认。
+func TestDenyBanAcceptsIPv6BucketForm(t *testing.T) {
+	s := newDenyTestServer(t)
+	banSource(t, s, "2001:db8:1:2::5")
+	items, _ := s.gfw.BanSnapshot(0)
+	if len(items) != 1 || items[0].IP != "2001:db8:1:2::/64" {
+		t.Fatalf("封禁列表应显示 /64 分桶，实际 %+v", items)
+	}
+	code, resp := postDeny(t, s, `{"ip":"2001:db8:1:2::/64"}`)
+	if code != http.StatusOK || resp.Data.Added != 1 || resp.Data.Unbanned != 1 {
+		t.Fatalf("/64 写法应能加入拒绝名单并解封，实际 %d %+v", code, resp.Data)
+	}
+	if got := s.deps.Config.Snapshot().GlobalFirewall.DenyIPs; len(got) != 1 || got[0] != "2001:db8:1:2::/64" {
+		t.Fatalf("拒绝名单应收下 /64 条目，实际 %v", got)
+	}
+}

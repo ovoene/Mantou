@@ -115,7 +115,8 @@ func scanBanKey(r *http.Request) (string, bool) {
 	if ip == nil {
 		return ipx.RemoteHost(r.RemoteAddr), true
 	}
-	return ip.String(), true
+	// IPv6 按 /64 记账（审计 R-02）：按整址记，换个后缀就是一份从零开始的计数，阈值永远到不了。
+	return ipx.BucketString(ip), true
 }
 
 // banned 报告这次请求是否来自正在封禁中的来源，以及还要等多久。

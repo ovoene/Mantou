@@ -37,6 +37,19 @@ export interface Appearance {
   card: AppearanceCard
   font: AppearanceFont
   layout: AppearanceLayout
+  // 吉祥物形象（登录页、侧栏、背景小头像）。老配置没有这个字段，读取一律经 mascotOf。
+  mascot?: string
+}
+
+// 吉祥物：可选的形象，顺序即设置页里的排列顺序。第一个是默认值。
+// 与后端 internal/server/api_appearance.go 的 validMascots 必须一致。
+export const MASCOTS = ['cat', 'dog', 'bunny', 'panda', 'chick'] as const
+export type MascotKind = (typeof MASCOTS)[number]
+
+// mascotOf 取外观里的吉祥物；没设、或者是不认识的值（老配置、手改过的配置）都回落到小猫咪。
+export function mascotOf(a: Pick<Appearance, 'mascot'> | null | undefined): MascotKind {
+  const m = a?.mascot
+  return (MASCOTS as readonly string[]).includes(m ?? '') ? (m as MascotKind) : MASCOTS[0]
 }
 
 // 配色预设：「设置 → 外观」里的一键配色，也是默认外观的来源（默认 = cloud）。
@@ -103,7 +116,41 @@ export const PRESET_CARD = { radius: 18, opacity: 0.86 } as const
 
 // LEGACY_DEFAULT_GRADIENT 改版前的默认背景。仍认得它，是为了深色模式下把它和预设一样
 // 换成深色底（见 isBuiltinLightGradient）：老安装的配置里存的就是这一串。
-const LEGACY_DEFAULT_GRADIENT = 'linear-gradient(135deg,#e6efff 0%,#f3f0ff 100%)'
+export const LEGACY_DEFAULT_GRADIENT = 'linear-gradient(135deg,#e6efff 0%,#f3f0ff 100%)'
+
+// normalizeColor 把各种写法的颜色统一成小写 #rrggbb，供"是不是某套预设"比较用。
+// 取色器开了 show-alpha 之后存的是 rgba(79, 124, 255, 1)，老配置里可能是大写或三位简写，
+// 字符串直接比会把明明一样的颜色判成不同。认不出的写法原样转小写返回。
+export function normalizeColor(c: string): string {
+  const s = (c || '').trim().toLowerCase()
+  let m = /^#([0-9a-f]{3})$/.exec(s)
+  if (m) return '#' + [...m[1]].map((x) => x + x).join('')
+  m = /^#([0-9a-f]{6})(?:ff)?$/.exec(s)
+  if (m) return '#' + m[1]
+  const r = /^rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*(?:,\s*(1|1\.0+)\s*)?\)$/.exec(s)
+  if (r) return '#' + r.slice(1, 4).map((x) => Math.min(255, +x).toString(16).padStart(2, '0')).join('')
+  return s
+}
+
+// matchPreset 判断当前外观用的是哪套预设；对不上任何一套（用户自己调过颜色或背景）返回 undefined。
+//
+// 两档判断：
+//   1. 背景渐变与主色、强调色都和预设一致 —— 就是那一套；
+//   2. 主色、强调色一致，背景是内置浅色渐变之一（含改版前的默认）或留空跟随主题 ——
+//      老版本装的面板存的是旧渐变，颜色却没动过，这种也算那一套，否则设置页一个都不亮。
+// 背景换成纯色或图片时不算任何一套：那已经不是预设的样子了。
+export function matchPreset(a: Pick<Appearance, 'colors' | 'background'>): AppearancePreset | undefined {
+  if (a.background.type !== 'gradient') return undefined
+  const primary = normalizeColor(a.colors.primary)
+  const accent = normalizeColor(a.colors.accent)
+  const sameColors = (p: AppearancePreset) =>
+    normalizeColor(p.colors.primary) === primary && normalizeColor(p.colors.accent) === accent
+  const bg = (a.background.value || '').trim()
+  return (
+    APPEARANCE_PRESETS.find((p) => p.gradient === bg && sameColors(p)) ??
+    (bg === '' || isBuiltinLightGradient(bg) ? APPEARANCE_PRESETS.find(sameColors) : undefined)
+  )
+}
 
 // isBuiltinLightGradient 判断背景渐变是不是内置的浅色款（预设或改版前的默认）。
 // 这些渐变是为浅色设计的，深色模式下直接画出来就是"深色卡片压在一片浅色背景上"，
@@ -147,6 +194,7 @@ export function defaultAppearance(): Appearance {
     card: { opacity: 0, blur: 14, radius: 0, shadow: 'md' },
     font: { family: 'system', scale: 1, weight: 400 },
     layout: { sidebar: 'expanded', density: 'comfortable' },
+    mascot: 'cat',
   }
   applyPreset(a, APPEARANCE_PRESETS[0])
   return a

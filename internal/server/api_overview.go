@@ -364,6 +364,14 @@ func (s *Server) handleUpdateSettings(c *gin.Context) {
 			respondError(c, http.StatusBadRequest, "启用面板 HTTPS 必须填写有效的单一访问域名")
 			return
 		}
+		// 只在域名真的要变（或 HTTPS 刚要开）时查：已经在用的面板域名若因旧配置而与别处重叠，
+		// 不该挡住一次不相干的设置保存。
+		if !before.Panel.HTTPS.Enabled || !sameDomain(before.Panel.HTTPS.Domain, normalizedDomain) {
+			if err := checkPanelDomainUnclaimed(before, normalizedDomain); err != nil {
+				respondError(c, http.StatusBadRequest, err.Error())
+				return
+			}
+		}
 		configured := false
 		certEnabled := false
 		for _, item := range before.Certs {

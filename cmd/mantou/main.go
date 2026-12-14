@@ -14,6 +14,7 @@ import (
 
 	"mantou/internal/app"
 	"mantou/internal/config"
+	"mantou/internal/errpage"
 	"mantou/internal/fsx"
 	"mantou/internal/lockfile"
 	"mantou/internal/logx"
@@ -99,6 +100,9 @@ func run(dataDir string) error {
 		return err
 	}
 	cfg := cfgMgr.Snapshot()
+	// 错误页上的吉祥物跟随「设置 → 外观 → 吉祥物」。每次渲染现读一次快照（原子指针加载，不拷贝），
+	// 外观保存、备份导入、恢复默认都不必再单独通知错误页。取到的值在 errpage 里还会再过一遍白名单。
+	errpage.SetMascotSource(func() string { return cfgMgr.Snapshot().Settings.Appearance.Mascot })
 
 	// 2. 日志（控制台 + 轮转文件 + 内存环形缓冲）。
 	// 「日志最大条数」（cfg.Settings.Log.MaxEntries）是全程序日志量的唯一总开关，

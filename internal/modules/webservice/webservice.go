@@ -87,6 +87,9 @@ type Module struct {
 	// 链接状态日志去重：每个 childID 最近一次写入程序日志的状态（true=正常, false=错误）；
 	// 探测结果与上次不同时才记录一条，避免每 60s 重复刷屏；启动/新增子项的首次探测也会记录。
 	linkLogState map[string]bool
+	// probed 当前在探测清单里的子项（由 refreshProbeTargets 维护）。probeAndRecord 据此丢掉
+	// 清单刷新前就已出发、回来时子项已不再探测的那次结果。与 linkStatus 同受 statMu 保护。
+	probed map[string]bool
 
 	// 日志抑制器：连接/断开按 IP、错误按签名，在 10 分钟窗口内仅记首条，内存有界。
 	suppressor *logSuppressor
@@ -121,6 +124,9 @@ type childBinding struct {
 	service       string
 	child         config.WebChild
 	probeInterval time.Duration // 该子项所属父项的主动探测间隔（作用于其下全部子项）
+	// noProbe 不对这个子项做后端主动探测（父项或子项关了探测，见 config.WebChild.ProbeEnabledUnder）。
+	// 写成"不探"而不是"探"：零值要等于"照常探测"，手搓 childBinding 的地方（测试）不必逐个补上。
+	noProbe bool
 }
 
 // wsGroup 是按 (地址族, 端口) 聚合后的监听配置（父项 + 其下已启用子项）。
@@ -165,8 +171,20 @@ const ownerWebhook = "webhook"
 
 // groupSignature 生成单个监听的配置指纹，用于判断是否需要重建：
 // 涵盖地址族、端口、TLS 开关/最低版本与各子项绑定，任一影响运行时行为的字段变更都会改变指纹。
+//
+// 只管探测的那几项（探测间隔、探测开关）刻意排除在外：它们不改变这条监听怎么接请求，
+// 却会让指纹变掉、整条监听关掉重建——拨一下「后端探测」开关就把正在进行的反代连接全断了。
+// 探测那一侧的变化由 refreshProbeTargets 自己比对、自己生效，不需要借监听重建。
 func groupSignature(g *wsGroup) string {
-	return fmt.Sprintf("%+v", g)
+	cp := *g
+	cp.bindings = make([]childBinding, len(g.bindings))
+	for i, b := range g.bindings {
+		b.probeInterval = 0
+		b.noProbe = false
+		b.child.ProbeDisabled = false
+		cp.bindings[i] = b
+	}
+	return fmt.Sprintf("%+v", &cp)
 }
 
 // New 创建 Web 服务模块。
@@ -240,7 +258,15 @@ func (m *Module) newProbeClient(insecure bool) *http.Client {
 	if insecure {
 		tr.TLSClientConfig = &tls.Config{InsecureSkipVerify: true} //nolint:gosec // 由用户显式开启
 	}
-	return &http.Client{Timeout: probeTimeout, Transport: tr}
+	return &http.Client{
+		Timeout:   probeTimeout,
+		Transport: tr,
+		// 不跟随跳转：探的是「这个后端」，3xx 本身就是它活着的回答（probeUpstream 按 <400 判可达）。
+		// 跟过去反而探错了对象——目标可能是外站，也可能是一个要凭刚发的 Cookie 才进得去的页面：
+		// Passw 的入口路径回 302 + Set-Cookie 跳到 "/"，探测客户端没有 Cookie 罐，
+		// 跟过去的 "/" 必然是伪装 404，于是一个完全正常的后端被标成「访问错误 (404)」。
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}
 }
 
 // SetCertResolver 注入证书解析器（由证书模块提供）。
@@ -378,7 +404,8 @@ func (m *Module) Reload(cfg *config.Config) error {
 				label = strings.TrimSpace(ws.Name + " / " + ch.Note)
 				label = strings.TrimPrefix(label, "/ ")
 			}
-			g.bindings = append(g.bindings, childBinding{service: label, child: ch, probeInterval: normalizeProbeInterval(ws.ProbeInterval)})
+			g.bindings = append(g.bindings, childBinding{service: label, child: ch,
+				probeInterval: normalizeProbeInterval(ws.ProbeInterval), noProbe: !ch.ProbeEnabledUnder(*ws)})
 			if ch.TLS {
 				g.useTLS = true
 				if v := tlsMinVersion(ch.TLSMinVersion); v > g.minVer {
@@ -413,10 +440,11 @@ func (m *Module) Reload(cfg *config.Config) error {
 		}
 	}
 
-	// 裁剪已不存在子项的连接计数与链接状态，保证运行态映射只保留当前子项，
+	// 裁剪已不存在子项的连接计数，保证运行态映射只保留当前子项，
 	// 内存随子项数有界（即便长期启停/增删子项也不会无限累计）。
+	// 链接状态由下面的 refreshProbeTargets 按"是否还在探测"一并裁剪（范围更大：
+	// 关了探测、没配后端的子项也清），这里不再单独裁一遍。
 	m.pruneConns(present)
-	m.pruneLinkStatus(present)
 
 	// 期望监听指纹：配置完全一致的监听无需重建。
 	//
@@ -431,6 +459,18 @@ func (m *Module) Reload(cfg *config.Config) error {
 	desiredSig := make(map[string]string, len(groups))
 	for key, g := range groups {
 		desiredSig[key] = groupSignature(g)
+	}
+
+	// 刷新主动探测目标：依据当前启用的子项重建清单（仅含已配置后端链接、且开着探测的子项）。
+	// 排在快速路径之前：探测开关与探测间隔不进监听指纹（见 groupSignature），只改了它们的
+	// 那次保存会走快速路径直接返回——放在后面的话，这类改动就永远不生效。
+	// 有目标变了才踢一下，让改动立即反映出来，不必等一个完整的探测周期；
+	// 什么都没变（保存了一个无关的设置）就不踢，免得每次保存都把所有后端重探一遍。
+	if m.refreshProbeTargets(groups) {
+		select {
+		case m.probeKick <- struct{}{}:
+		default:
+		}
 	}
 
 	// 快速路径：期望监听集合与现状完全一致且均健康 → 无需任何变更，直接返回。
@@ -486,13 +526,6 @@ func (m *Module) Reload(cfg *config.Config) error {
 		m.servers[key] = s
 	}
 	m.publishLive()
-	// 刷新主动探测目标：依据当前启用的子项重建清单（仅含已配置后端链接的子项），
-	// 并立即触发一次探测，避免改配置后等待一个完整探测周期才反映最新可达性。
-	m.refreshProbeTargets(groups)
-	select {
-	case m.probeKick <- struct{}{}:
-	default:
-	}
 	return nil
 }
 

@@ -23,14 +23,23 @@ import {
   ArrowDown,
 } from '@element-plus/icons-vue'
 import { useAuthStore } from '@/stores/auth'
+import { useAppearanceStore } from '@/stores/appearance'
 import { prefetchView } from '@/router'
 import AppBackdrop from '@/components/AppBackdrop.vue'
+import MascotPerch from '@/components/MascotPerch.vue'
 import LangSwitch from '@/components/LangSwitch.vue'
 import TopClock from '@/components/TopClock.vue'
+import TopbarDeco from '@/components/TopbarDeco.vue'
+import AvatarEars from '@/components/AvatarEars.vue'
 
 const { t } = useI18n()
 const router = useRouter()
 const route = useRoute()
+
+// 侧栏空白处的吉祥物（形象在「设置 → 外观」里选）：鼠标移上去眯眼开心一下（见 BunMascot 的 happy），
+// 点一下蹦一下、说句话（见 MascotPerch）。手机上没有悬停，点击是唯一能逗它的方式。
+const appStore = useAppearanceStore()
+const petHappy = ref(false)
 const auth = useAuthStore()
 
 const collapsed = ref(false)
@@ -93,6 +102,26 @@ async function doLogout() {
   router.replace({ name: 'login' })
 }
 
+// 下拉菜单第一行的问候语，按打开那一刻的钟点挑一句。
+// 只在下拉展开时算一次（visible-change），不跟着时钟每秒变：菜单开着的那几秒里换句话反而奇怪。
+const greetKey = ref('account.greet.morning')
+function onAdminVisible(open: boolean) {
+  if (!open) return
+  const h = new Date().getHours()
+  greetKey.value =
+    h < 5
+      ? 'account.greet.night'
+      : h < 11
+        ? 'account.greet.morning'
+        : h < 13
+          ? 'account.greet.noon'
+          : h < 18
+            ? 'account.greet.afternoon'
+            : h < 22
+              ? 'account.greet.evening'
+              : 'account.greet.night'
+}
+
 // 顶栏管理员下拉菜单动作。
 function onAdminCommand(cmd: string) {
   if (cmd === 'account') openAccount()
@@ -118,13 +147,12 @@ onBeforeUnmount(() => mq?.removeEventListener('change', onNarrowChange))
 
 const iconsOnly = computed(() => collapsed.value || narrow.value)
 
-// 当前显示提示的那一项（菜单名，退出用 logoutKey）。空串表示都不显示。
+// 当前显示提示的那一项（菜单名）。空串表示都不显示。
 //
 // el-tooltip 传了 :visible 就是受控模式，它自带的 hover 触发全部失效（见 tooltip 的
 // stopWhenControlledOrDisabled），显示时机整个由这里决定——正是要这样：
 // 触屏上"悬停"是不存在的，得换成长按，两种设备的时机不是同一套。
 const tipFor = ref('')
-const logoutKey = '__logout'
 // 侧栏重新展开（或屏幕变宽）时把它清干净。留着上一次那个名字不是"反正看不见"：
 // el-tooltip 在 disabled 转回 false 的那一刻会照着 visible 把提示重新弹出来
 // （见它内部对 disabled 的 watch），于是下一次收起时会凭空冒出一个，鼠标根本不在上面。
@@ -192,10 +220,6 @@ function fromLongPress() {
 function onMenuClick(name: string) {
   if (fromLongPress()) return
   go(name)
-}
-function onLogoutClick() {
-  if (fromLongPress()) return
-  void doLogout()
 }
 // 指针移到菜单项上（或它拿到焦点）：预取那一页的代码块，顺带把名称提示带出来。
 function onMenuEnter(name: string) {
@@ -272,7 +296,8 @@ async function submitAccount() {
 </script>
 
 <template>
-  <AppBackdrop dim />
+  <!-- avoid：装饰只在卡片、侧栏、顶栏之间露出来的空白里显示（见 AppBackdrop）。 -->
+  <AppBackdrop dim avoid=".mt-glass, .el-card" />
   <div class="layout" :class="{ collapsed }">
     <aside class="sidebar mt-glass">
       <div class="brand">
@@ -308,35 +333,19 @@ async function submitAccount() {
           </button>
         </el-tooltip>
       </nav>
-      <div class="side-foot">
-        <el-tooltip
-          :content="t('nav.logout')"
-          placement="right"
-          :offset="12"
-          :disabled="!iconsOnly"
-          :visible="tipFor === logoutKey"
-        >
-          <button
-            class="menu-item logout"
-            @mouseenter="showTip(logoutKey)"
-            @mouseleave="hideTip(logoutKey)"
-            @focus="showTip(logoutKey)"
-            @blur="hideTip(logoutKey)"
-            @touchstart.passive="tipTouchStart(logoutKey)"
-            @touchmove.passive="tipTouchMove()"
-            @touchend.passive="tipTouchEnd(logoutKey)"
-            @touchcancel.passive="tipTouchEnd(logoutKey)"
-            @click="onLogoutClick"
-          >
-            <el-icon class="mi"><SwitchButton /></el-icon>
-            <span v-show="!collapsed">{{ t('nav.logout') }}</span>
-          </button>
-        </el-tooltip>
+      <!-- 菜单下方的空白：放一只趴在软垫上的小猫。高度不够时由容器查询藏起来。
+           退出登录挪到了顶栏头像的下拉菜单里，侧栏底部就只留它。 -->
+      <div v-show="!collapsed" class="side-pet" aria-hidden="true">
+        <div class="pet" @mouseenter="petHappy = true" @mouseleave="petHappy = false">
+          <MascotPerch :kind="appStore.mascot" :mood="petHappy ? 'happy' : 'idle'" ledge />
+        </div>
       </div>
     </aside>
 
     <main class="main">
       <header class="topbar mt-glass">
+        <!-- 顶栏的脚印、零食与头像耳朵都跟着吉祥物换（见 TopbarDeco / AvatarEars）。 -->
+        <TopbarDeco :kind="appStore.mascot" />
         <div class="topbar-left">
           <button class="collapse-btn" @click="collapsed = !collapsed">
             <el-icon><component :is="collapsed ? Expand : Fold" /></el-icon>
@@ -360,22 +369,37 @@ async function submitAccount() {
                那里是纵向排布，名字多长都放得下。 -->
           <!-- placement 用 bottom-end：默认的 bottom 是以头像为中心展开，菜单比头像宽得多，
                右半边会越过顶栏卡片、被浏览器挤到贴着屏幕右沿。改成右对齐后跟着头像走。 -->
-          <el-dropdown trigger="click" placement="bottom-end" @command="onAdminCommand">
+          <el-dropdown
+            trigger="click"
+            placement="bottom-end"
+            popper-class="mt-user-menu"
+            @command="onAdminCommand"
+            @visible-change="onAdminVisible"
+          >
+            <!-- 头像戴一对与吉祥物同款的小耳朵、右下角一颗在线小绿点：都是绝对定位画在头像外围的，
+                 不占这一格的宽度（下面窄屏那几段算式里头像这块按 63 像素算）。 -->
             <div class="user">
-              <el-avatar :size="30" class="ava">{{
-                (auth.username || 'M').charAt(0).toUpperCase()
-              }}</el-avatar>
+              <span class="ava-wrap">
+                <AvatarEars :kind="appStore.mascot" />
+                <el-avatar :size="30" class="ava">{{
+                  (auth.username || 'M').charAt(0).toUpperCase()
+                }}</el-avatar>
+                <i class="online" aria-hidden="true"></i>
+              </span>
               <el-icon class="caret"><ArrowDown /></el-icon>
             </div>
             <template #dropdown>
               <el-dropdown-menu>
                 <!-- 一个普通 li，不是 el-dropdown-item：菜单项会参与键盘上下选中
                      与 command 派发，而这一行只是显示当前登录的是谁，点它不该有反应。 -->
-                <li class="dd-user">{{ auth.username }}</li>
+                <li class="dd-user">
+                  <span class="dd-greet">{{ t(greetKey) }}</span>
+                  <span class="dd-name">{{ auth.username }}</span>
+                </li>
                 <el-dropdown-item command="account" :icon="User" divided>{{
                   t('account.title')
                 }}</el-dropdown-item>
-                <el-dropdown-item command="logout" :icon="SwitchButton" divided>{{
+                <el-dropdown-item command="logout" :icon="SwitchButton" divided class="dd-logout">{{
                   t('nav.logout')
                 }}</el-dropdown-item>
               </el-dropdown-menu>
@@ -501,7 +525,30 @@ async function submitAccount() {
   display: flex;
   flex-direction: column;
   gap: 4px;
+}
+/* 菜单下方剩下的空白都给小猫；不够高（窗口矮、菜单项多）就整个不显示，不挤压菜单。 */
+.side-pet {
   flex: 1;
+  min-height: 0;
+  container-type: size;
+  display: flex;
+  align-items: flex-end;
+  justify-content: center;
+  padding-bottom: 10px;
+}
+/* 尺寸跟着空白走：最大 118 宽；空白矮时按高度等比缩小（140:76 是小猫的画布比例），
+ * 矮到 52px 以下再缩就看不清了，干脆不显示。cqh 是 .side-pet 这个容器高度的 1%。 */
+.pet {
+  width: min(118px, calc((100cqh - 8px) * 140 / 76));
+}
+.pet :deep(svg) {
+  width: 100%;
+  height: auto;
+}
+@container (max-height: 52px) {
+  .pet {
+    display: none;
+  }
 }
 .menu-item {
   display: flex;
@@ -541,9 +588,6 @@ async function submitAccount() {
   font-size: 18px;
   flex-shrink: 0;
 }
-.logout:hover {
-  color: var(--mt-danger);
-}
 .main {
   flex: 1;
   min-width: 0;
@@ -561,16 +605,19 @@ async function submitAccount() {
   z-index: 5;
 }
 .topbar-left {
+  position: relative;
   flex: 1;
   display: flex;
   align-items: center;
 }
 .topbar-center {
+  position: relative;
   flex: 0 0 auto;
   display: flex;
   justify-content: center;
 }
 .topbar-right {
+  position: relative;
   flex: 1;
   display: flex;
   align-items: center;
@@ -586,6 +633,13 @@ async function submitAccount() {
   display: grid;
   place-items: center;
   padding: 4px;
+  border-radius: 9px;
+  transition: background 0.16s, color 0.16s, transform 0.2s;
+}
+.collapse-btn:hover {
+  background: color-mix(in srgb, var(--mt-primary) 10%, transparent);
+  color: var(--mt-primary);
+  transform: scale(1.08);
 }
 .top-clock {
   flex-shrink: 0;
@@ -619,18 +673,78 @@ async function submitAccount() {
   background: linear-gradient(135deg, var(--mt-primary), var(--mt-accent));
   color: #fff;
   font-weight: 600;
+  box-shadow: 0 0 0 2px var(--mt-card-bg);
+  transition: transform 0.25s cubic-bezier(0.34, 1.56, 0.64, 1);
+}
+/* 头像外围：一对耳朵（AvatarEars，下半截被头像盖住）+ 在线小绿点。
+ * isolation 让耳朵的 z-index: -1 只沉到头像下面，不会沉到顶栏卡片底色下面去。 */
+.ava-wrap {
+  position: relative;
+  display: inline-flex;
+  isolation: isolate;
+}
+/* 鼠标移上来：头像微微歪头（耳朵那一抖见 AvatarEars）。 */
+.user:hover .ava {
+  transform: rotate(-6deg) scale(1.05);
+}
+.online {
+  position: absolute;
+  right: -1px;
+  bottom: -1px;
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  background: #22c55e;
+  box-shadow: 0 0 0 2px var(--mt-card-bg);
+}
+/* 一圈慢慢扩散又消失的波纹：只表示"在线"，所以很淡、很慢。 */
+.online::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  border-radius: 50%;
+  background: #22c55e;
+  animation: online-ping 2.4s ease-out infinite;
+}
+@keyframes online-ping {
+  0% {
+    transform: scale(1);
+    opacity: 0.55;
+  }
+  70%,
+  100% {
+    transform: scale(2.4);
+    opacity: 0;
+  }
 }
 /* 下拉里第一行：当前登录的是谁。
  * 用 max-width + 折行而不是省略号——挪到这里就是为了把名字完整显示出来，
  * 而这一列是纵向的，长名字多占一行就是了。 */
 .dd-user {
   list-style: none;
-  padding: 7px 16px 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin: 2px 6px 4px;
+  padding: 8px 12px 9px;
+  min-width: 150px;
   max-width: 220px;
-  font-size: 13px;
-  font-weight: 600;
+  border-radius: 10px;
   line-height: 1.35;
+  background: linear-gradient(
+    120deg,
+    color-mix(in srgb, var(--mt-primary) 12%, transparent),
+    color-mix(in srgb, var(--mt-accent) 12%, transparent)
+  );
+}
+.dd-greet {
+  font-size: 12px;
   color: var(--mt-text-soft);
+}
+.dd-name {
+  font-size: 14px;
+  font-weight: 650;
+  color: var(--mt-text);
   word-break: break-all;
 }
 .caret {
@@ -677,6 +791,10 @@ async function submitAccount() {
   .brand-name,
   .menu-item span {
     display: none !important;
+  }
+  /* 只剩图标的窄侧栏放不下小猫 */
+  .pet {
+    display: none;
   }
 }
 
@@ -725,5 +843,14 @@ async function submitAccount() {
     order: 3;
     flex: 1 0 100%;
   }
+}
+</style>
+
+<!-- 下拉菜单是传送到 body 下的，scoped 样式够不到菜单项本身，用 popper-class 圈住范围。 -->
+<style>
+.mt-user-menu .dd-logout:not(.is-disabled):hover,
+.mt-user-menu .dd-logout:not(.is-disabled):focus {
+  color: var(--mt-danger);
+  background: color-mix(in srgb, var(--mt-danger) 10%, transparent);
 }
 </style>

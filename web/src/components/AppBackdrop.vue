@@ -1,10 +1,10 @@
 <script setup lang="ts">
 // 固定铺满的背景层，样式由 style.css 的 .mt-backdrop + CSS 变量驱动。
 //
-// 背景之上还有一层装饰元素（云朵、星星、爱心、小馒头、星球、彩虹、气泡），让页面活泼一些。
+// 背景之上还有一层装饰元素（云朵、星星、爱心、小馒头猫、星球、彩虹、气泡），让页面活泼一些。
 //
 // - 颜色全部取主题色（主色 / 强调色 / 警告色，外加一个由主色调出来的粉），换配色、
-//   在设置页实时预览时跟着一起变，这里不写死任何一套颜色（小馒头的面皮除外）。
+//   在设置页实时预览时跟着一起变，这里不写死任何一套颜色（小头像用吉祥物自己的配色）。
 // - 位置用百分比，随窗口大小自然铺开；整层 pointer-events: none，不挡任何点击。
 // - 纯 SVG、不引用外部资源，不需要放宽 CSP。
 // - 背景设成图片时整层隐藏（:root[data-bg='image']，由 stores/appearance.ts 写入），
@@ -17,9 +17,16 @@
 // 面板内部不开：那里是干活的地方，动来动去分散注意力，也白白占着重绘。
 // 动画只动 transform / opacity（合成层完成，不触发布局）；系统开了「减少动态效果」时
 // style.css 末尾那条全局规则会把动画停掉，这里也不再挂鼠标监听。
+//
+// avoid：一个 CSS 选择器（面板内部传卡片、侧栏、顶栏）。被这些元素盖住的装饰会淡出，
+// 只在露出来的空白处显示——卡片与侧栏是半透明的，不这样做图形会从后面隐约透出来。
+// 窗口缩放、滚动、换页、内容变化（数据加载完卡片变高）时重新判断，每帧最多算一次。
 import { onBeforeUnmount, onMounted, ref } from 'vue'
+import BunMascot from '@/components/BunMascot.vue'
+import { useAppearanceStore } from '@/stores/appearance'
 
-const props = defineProps<{ dim?: boolean; live?: boolean }>()
+const props = defineProps<{ dim?: boolean; live?: boolean; avoid?: string }>()
+const appStore = useAppearanceStore()
 
 type Kind = 'cloud' | 'sparkle' | 'heart' | 'bun' | 'planet' | 'rainbow' | 'bubble'
 type Anim = 'bob' | 'drift' | 'twinkle' | 'sway'
@@ -36,11 +43,10 @@ interface Item {
   rot?: number // 初始旋转角度
 }
 
-const VIEWBOX: Record<Kind, string> = {
+const VIEWBOX: Record<Exclude<Kind, 'bun'>, string> = {
   cloud: '0 0 64 40',
   sparkle: '0 0 24 24',
   heart: '0 0 24 22',
-  bun: '0 0 48 40',
   planet: '0 0 48 34',
   rainbow: '0 0 60 32',
   bubble: '0 0 24 24',
@@ -58,8 +64,8 @@ const items: Item[] = [
   { k: 'sparkle', c: 'c-w', pos: 'left:31%;bottom:8%', w: 12, o: 0.75, a: 'twinkle', dur: 3, delay: 1.6, depth: 12 },
   { k: 'heart', c: 'c-k', pos: 'left:9%;top:50%', w: 22, o: 0.75, a: 'bob', dur: 5, rot: -12, depth: 20 },
   { k: 'heart', c: 'c-k', pos: 'right:23%;top:42%', w: 15, o: 0.65, a: 'bob', dur: 4.4, delay: 1.5, rot: 14, depth: 16 },
-  { k: 'bun', c: 'c-w', pos: 'left:19%;bottom:12%', w: 46, o: 0.95, a: 'bob', dur: 4.8, rot: -8, depth: 24 },
-  { k: 'bun', c: 'c-w', pos: 'right:8%;top:30%', w: 34, o: 0.9, a: 'bob', dur: 5.6, delay: 2, rot: 10, depth: 18 },
+  { k: 'bun', c: 'c-w', pos: 'left:19%;bottom:12%', w: 64, o: 0.95, a: 'bob', dur: 4.8, rot: -8, depth: 24 },
+  { k: 'bun', c: 'c-w', pos: 'right:8%;top:30%', w: 48, o: 0.9, a: 'bob', dur: 5.6, delay: 2, rot: 10, depth: 18 },
   { k: 'planet', c: 'c-a', pos: 'right:10%;bottom:40%', w: 44, o: 0.55, a: 'sway', dur: 7, depth: 14 },
   { k: 'rainbow', c: 'c-p', pos: 'left:5%;bottom:7%', w: 70, o: 0.6, a: 'sway', dur: 8, delay: 3, depth: 10 },
   { k: 'bubble', c: 'c-p', pos: 'left:28%;top:8%', w: 18, o: 0.5, a: 'bob', dur: 6, depth: 26 },
@@ -74,6 +80,58 @@ function styleOf(it: Item) {
     `--depth:${it.depth}px;--rot:${it.rot ?? 0}deg`
   )
 }
+
+// ---- 避开卡片（仅 avoid）----
+const itemEls: (HTMLElement | null)[] = []
+const covered = ref<boolean[]>([])
+const AVOID_PAD = 10 // 离卡片边缘这么近也算压住：贴着卡片边的图形看着像漏出来的
+let checkRaf = 0
+function scheduleCheck() {
+  if (checkRaf) return
+  checkRaf = requestAnimationFrame(() => {
+    checkRaf = 0
+    checkCovered()
+  })
+}
+function checkCovered() {
+  if (!props.avoid) return
+  const obstacles: DOMRect[] = []
+  document.querySelectorAll(props.avoid).forEach((el) => {
+    const r = el.getBoundingClientRect()
+    if (r.width > 0 && r.height > 0) obstacles.push(r)
+  })
+  covered.value = itemEls.map((el) => {
+    if (!el) return false
+    const r = el.getBoundingClientRect()
+    return obstacles.some(
+      (o) =>
+        r.left < o.right + AVOID_PAD &&
+        r.right > o.left - AVOID_PAD &&
+        r.top < o.bottom + AVOID_PAD &&
+        r.bottom > o.top - AVOID_PAD,
+    )
+  })
+}
+let resizeObs: ResizeObserver | null = null
+let mutationObs: MutationObserver | null = null
+onMounted(() => {
+  if (!props.avoid) return
+  checkCovered()
+  window.addEventListener('resize', scheduleCheck, { passive: true })
+  // capture：页面里任何一个滚动容器滚动都要重算，scroll 事件不冒泡，只能在捕获阶段接。
+  window.addEventListener('scroll', scheduleCheck, { passive: true, capture: true })
+  resizeObs = new ResizeObserver(scheduleCheck)
+  resizeObs.observe(document.body)
+  mutationObs = new MutationObserver(scheduleCheck)
+  mutationObs.observe(document.body, { childList: true, subtree: true })
+})
+onBeforeUnmount(() => {
+  window.removeEventListener('resize', scheduleCheck)
+  window.removeEventListener('scroll', scheduleCheck, { capture: true })
+  resizeObs?.disconnect()
+  mutationObs?.disconnect()
+  if (checkRaf) cancelAnimationFrame(checkRaf)
+})
 
 // ---- 鼠标视差（仅 live）----
 const root = ref<HTMLElement | null>(null)
@@ -104,8 +162,17 @@ onBeforeUnmount(() => {
 <template>
   <div class="mt-backdrop" aria-hidden="true"></div>
   <div ref="root" class="mt-deco" :class="{ 'is-dim': dim, 'is-live': live }" aria-hidden="true">
-    <div v-for="(it, i) in items" :key="i" class="d" :class="it.c" :style="styleOf(it)">
-      <svg :class="'a-' + it.a" :viewBox="VIEWBOX[it.k]">
+    <div
+      v-for="(it, i) in items"
+      :key="i"
+      :ref="(el) => (itemEls[i] = el as HTMLElement | null)"
+      class="d"
+      :class="[it.c, { covered: covered[i] }]"
+      :style="styleOf(it)"
+    >
+      <!-- 小头像：直接用吉祥物组件只画头的模式，跟着设置里选的形象走 -->
+      <BunMascot v-if="it.k === 'bun'" :class="'a-' + it.a" :kind="appStore.mascot" bare />
+      <svg v-else :class="'a-' + it.a" :viewBox="VIEWBOX[it.k as Exclude<Kind, 'bun'>]">
         <!-- 云朵 -->
         <path
           v-if="it.k === 'cloud'"
@@ -124,23 +191,6 @@ onBeforeUnmount(() => {
           d="M12 21s-9-5.6-9-12a5 5 0 0 1 9-3 5 5 0 0 1 9 3c0 6.4-9 12-9 12z"
           fill="currentColor"
         />
-        <!-- 小馒头 -->
-        <g v-else-if="it.k === 'bun'">
-          <path
-            d="M4 36C4 20 12.5 6 24 6S44 20 44 36Z"
-            class="bun-skin"
-            stroke="currentColor"
-            stroke-opacity="0.6"
-            stroke-width="2"
-            stroke-linejoin="round"
-          />
-          <path d="M19 10q5-5 10 0" fill="none" stroke="currentColor" stroke-opacity="0.55" stroke-width="1.8" stroke-linecap="round" />
-          <ellipse cx="12.5" cy="29" rx="3.6" ry="2.3" class="bun-cheek" />
-          <ellipse cx="35.5" cy="29" rx="3.6" ry="2.3" class="bun-cheek" />
-          <circle cx="17.5" cy="24" r="2.3" class="bun-ink" />
-          <circle cx="30.5" cy="24" r="2.3" class="bun-ink" />
-          <path d="M22 28.2q2 2.2 4 0" fill="none" class="bun-ink-line" stroke-width="1.5" stroke-linecap="round" />
-        </g>
         <!-- 带环星球 -->
         <g v-else-if="it.k === 'planet'">
           <circle cx="24" cy="17" r="10" fill="currentColor" />

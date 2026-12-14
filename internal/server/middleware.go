@@ -326,6 +326,7 @@ func (s *Server) authRequired() gin.HandlerFunc {
 			c.Abort()
 			return
 		}
+		s.sessions.noteIP(token, c.ClientIP())
 		c.Set(ctxSessionToken, token)
 		c.Set("username", username)
 		c.Next()

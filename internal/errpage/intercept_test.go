@@ -419,3 +419,16 @@ func itoa(n int) string {
 	}
 	return string(b[i:])
 }
+
+// 上游自己的 CSP 原样保留，错误页那条只是追加——换成卡片页只会更严，不会放宽站点作者的策略。
+func TestRewriteUpstreamKeepsUpstreamCSP(t *testing.T) {
+	resp := upstreamResp(404, "text/plain", "404 page not found", "text/html", http.MethodGet)
+	resp.Header.Set("Content-Security-Policy", "default-src 'self'")
+	if err := RewriteUpstream(resp); err != nil {
+		t.Fatal(err)
+	}
+	got := resp.Header.Values("Content-Security-Policy")
+	if len(got) != 2 || got[0] != "default-src 'self'" || got[1] != pageCSP {
+		t.Fatalf("CSP = %q", got)
+	}
+}

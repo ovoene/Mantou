@@ -25,12 +25,19 @@ REM Explorer starts a .bat as  cmd.exe /c ""X:\...\name.bat" "  (note the traili
 REM PowerShell uses  cmd.exe /c ""X:\...\name.bat""  and a cmd prompt does not contain
 REM the script name at all. Quotes are swapped for # first: a quote left inside the
 REM variable would break the if syntax.
+REM MT_CLOSES: started through "cmd /c" (double-click, Run dialog, file managers,
+REM IDE launchers, PowerShell), i.e. the window may close as soon as we exit. Then a
+REM FAILED run always pauses, so the error stays readable even when the double-click
+REM detection above does not match this particular launcher. Typed at a cmd prompt
+REM there is no /c and nothing pauses.
 set "MT_PAUSE="
+set "MT_CLOSES="
 setlocal EnableDelayedExpansion
 set "MT_CCL=!CMDCMDLINE!"
 set "MT_CCL=!MT_CCL:"=#!"
 if /i not "!MT_CCL:%~nx0# #=!"=="!MT_CCL!" set "MT_PAUSE=1"
-endlocal & set "MT_PAUSE=%MT_PAUSE%"
+if /i not "!MT_CCL: /c =!"=="!MT_CCL!" set "MT_CLOSES=1"
+endlocal & set "MT_PAUSE=%MT_PAUSE%" & set "MT_CLOSES=%MT_CLOSES%"
 
 REM package.sh lives next to this file; work from there even when double-clicked.
 cd /d "%~dp0"
@@ -53,6 +60,7 @@ REM ---- run package.sh (forward all arguments) ----
 set "MT_RC=%errorlevel%"
 
 :finish
+if defined MT_CLOSES if not "%MT_RC%"=="0" set "MT_PAUSE=1"
 if defined MT_PAUSE (
   echo.
   pause

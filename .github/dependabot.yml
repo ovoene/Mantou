@@ -1,0 +1,36 @@
+# 依赖更新提醒（只开 PR，不自动合并）。
+#
+# 三处依赖各自一份：Go 模块、前端 npm 包、工作流里钉到提交 SHA 的 actions。
+# actions 那一项尤其要有人盯——ci.yml / release.yml 把 uses: 全钉在 SHA 上（理由见 ci.yml 文件头），
+# 钉死的代价是它们不会自己升级，上游修了漏洞这里也不会知道；Dependabot 会连同行尾的版本注释一起改。
+#
+# 每周一次、同类合成一个 PR：逐个包开 PR 的话，前端一次小版本更新就是十几个 PR。
+# 安全更新不受这里的分组与频率约束，GitHub 会在通告发布时单独开 PR。
+version: 2
+updates:
+  - package-ecosystem: gomod
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      go-deps:
+        patterns: ['*']
+    open-pull-requests-limit: 5
+
+  - package-ecosystem: npm
+    directory: /web
+    schedule:
+      interval: weekly
+    groups:
+      web-deps:
+        patterns: ['*']
+    open-pull-requests-limit: 5
+
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      actions:
+        patterns: ['*']
+    open-pull-requests-limit: 5

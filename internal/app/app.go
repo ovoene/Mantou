@@ -100,7 +100,11 @@ func Build(log *logx.Logger, cfgMgr *config.Manager, dataDir string) *App {
 	cronMod.RegisterHandler("wol.wake", func(a config.CronAction, timeoutSec int) (string, error) {
 		ctx, cancel := actionContext(timeoutSec, 30*time.Second)
 		defer cancel()
-		return wakeByID(ctx, cfgMgr, a.Params["deviceId"])
+		out, err := wakeByID(ctx, cfgMgr, a.Params["deviceId"])
+		if err == nil {
+			wolMod.NoteWake(a.Params["deviceId"])
+		}
+		return out, err
 	})
 	cronMod.RegisterHandler("cert.renew", func(a config.CronAction, timeoutSec int) (string, error) {
 		ctx, cancel := actionContext(timeoutSec, 10*time.Minute)

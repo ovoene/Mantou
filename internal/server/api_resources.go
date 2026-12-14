@@ -46,6 +46,10 @@ type resource[T any] struct {
 	rows      func([]T) any
 	normalize func(*T)
 	validate  func(*config.Config, T) error
+	// authorize 可选：落盘前的最后一道，跑在写锁里、validate 之后，拿得到这次请求
+	// （按会话核对一次性授权要用）。返回的错误若带 httpStatus() 就按它应答，否则 400。
+	// 放在 validate 之后：会被消耗的东西（一次性授权）只该在这次保存确定要落盘时才用掉。
+	authorize func(*gin.Context, *config.Config, *T) error
 	// validateDelete 删除前的校验，留空表示删除无条件放行（多数资源如此）。
 	//
 	// 与 validate 分开是因为两者拦的不是同一件事：validate 看的是"这份配置本身合不合法"，
@@ -85,6 +89,15 @@ type resource[T any] struct {
 	// POST <base>/:id/toggle 轻量端点，供列表里那个开关调用（见 registerCRUD 末尾）。
 	// 留空则不注册，列表若有开关就只能走整行 PUT。
 	setEnabled func(*T, bool)
+}
+
+// errStatus 取错误自带的 HTTP 状态码（实现了 httpStatus() 的），没有就用 fallback。
+func errStatus(err error, fallback int) int {
+	var se interface{ httpStatus() int }
+	if errors.As(err, &se) {
+		return se.httpStatus()
+	}
+	return fallback
 }
 
 // logOp 输出一条「动作 模块 下 条目」格式的 info 级审计日志。
@@ -301,6 +314,15 @@ func normalizeWebService(ws *config.WebService) {
 		for j, d := range ch.Domains {
 			ch.Domains[j] = strings.TrimSuffix(strings.ToLower(strings.TrimSpace(d)), ".")
 		}
+		// 放在域名规范化之后：「域名 + 路径」的写法要拿小写、去掉末尾点的域名来比。
+		// 个性路径只对反代子项有意义（探测与列表链接都只在反代上用它）。别的类型上清掉：
+		// 面板只在反代下显示这个输入框，用户填过再把类型改成静态站点，留下的值就看不见了——
+		// 万一那个值不合法，保存会报一个界面上找不到在哪改的错。
+		if ch.IsProxy() {
+			ch.EntryPath = normalizeEntryPath(ch.EntryPath, ch.Domains)
+		} else {
+			ch.EntryPath = ""
+		}
 		// 启用 TLS 即强制开启 HTTPS 跳转（面板把该开关锁成开启状态，此处兜住直接调 API 的情况）。
 		if ch.TLS {
 			ch.RedirectHTTPS = true
@@ -351,6 +373,14 @@ func validateWebService(cfg *config.Config, ws config.WebService, dataDir string
 		return fmt.Errorf("子项数量超过上限 %d 条（当前 %d 条）", config.MaxWebChildren, n)
 	}
 
+	// 端口范围：原先完全不查。0 会被运行期当成"没配"整组跳过（webservice.Reload 里 Port <= 0
+	// 的那一支），界面上却是启用、保存成功的样子；超出 65535 的则要到重载监听时才失败，
+	// 而那时这份配置已经落盘了。端口转发早就有这一道（validateForward），这里补齐。
+	// 只在启用时查，与下面几道同理：停用的父项不占监听，也不该挡住"先停用、再慢慢改"。
+	if ws.Enabled && (ws.Port < 1 || ws.Port > 65535) {
+		return fmt.Errorf("Web 服务端口需在 1-65535 之间")
+	}
+
 	if ws.Enabled && ws.Port == cfg.Panel.Port {
 		return fmt.Errorf("Web 服务端口 %d 与面板管理端口冲突，请改用其他端口", ws.Port)
 	}
@@ -379,6 +409,9 @@ func validateWebService(cfg *config.Config, ws config.WebService, dataDir string
 			if err := checkRouteDomainSyntax(d); err != nil {
 				return err
 			}
+		}
+		if err := checkEntryPath(child.EntryPath); err != nil {
+			return fmt.Errorf("子项 %s 的个性路径不合法：%w", childLabel(child), err)
 		}
 		switch child.TLSMinVersion {
 		case "1.2", "1.3":
@@ -580,6 +613,111 @@ func validateNoDisabledCertOnlyCoverage(cfg *config.Config, ws config.WebService
 // dataDir 是本进程实际使用的数据目录——原生部署的数据目录可以在任何地方，不能只比 "/data"。
 func validateStaticRoot(root, dataDir string) error {
 	return fsx.CheckStaticRoot(root, dataDir)
+}
+
+// maxEntryPathLen 个性路径的长度上限（含开头的 "/"）。Passw 的入口最长 128 位，留足余量。
+const maxEntryPathLen = 256
+
+// normalizeEntryPath 把用户填的个性路径规范成 "/a/b" 的形态，尽量猜中他的意思：
+//
+//   - 粘贴了完整网址（"https://i.example.com/gate"）→ 只取路径部分；
+//   - 写成「域名 + 路径」（"i.example.com/gate"，可带端口）→ 第一段是本子项的前端域名之一时
+//     去掉它。只认 domains 里有的：路径段里本来就允许出现 "."（"/v1.2/x"），
+//     凭"像不像域名"去猜会把合法路径吃掉一截；
+//   - 查询串与片段（"?" "#" 之后）丢掉——个性路径只是路径，探测也只拼路径；
+//   - 连续的 "/" 折叠成一个（"//gate" → "/gate"），缺开头的 "/" 补上；
+//   - 去空白；最后只剩 "/" 视为没填。
+//
+// 末尾的 "/" 原样保留——"/gate" 与 "/gate/" 对后端可能是两个路径（Passw 只认前者）。
+// 规范化之后仍不合法的（中文、空格、"%" 编码、".." 段……）交给 checkEntryPath 报错，
+// 不在这里悄悄改掉：那类字符没有一个"显然正确"的改法。
+func normalizeEntryPath(p string, domains []string) string {
+	p = strings.TrimSpace(p)
+	if p == "" {
+		return ""
+	}
+	// 完整网址：只认 http / https 开头的，按 URL 解析后取路径。别的协议（"abc://x/y"）
+	// 不猜——那多半是填错了，原样留给校验去报错，而不是悄悄取出一个不相干的路径。
+	//
+	// 取 EscapedPath 而不是 Path：Path 是解码后的形态，"/a%2Fb" 会变成 "/a/b"——
+	// 路径的含义被悄悄改了。保留编码形式，"%" 照常被 checkEntryPath 拒掉，用户看得到。
+	if i := strings.Index(p, "://"); i > 0 {
+		if scheme := strings.ToLower(p[:i]); scheme == "http" || scheme == "https" {
+			if u, err := url.Parse(p); err == nil && u.Host != "" {
+				p = u.EscapedPath()
+			}
+		}
+	}
+	// 查询串与片段
+	if i := strings.IndexAny(p, "?#"); i >= 0 {
+		p = p[:i]
+	}
+	// 「域名 + 路径」：第一段（去掉端口）是本子项的前端域名时去掉它
+	if !strings.HasPrefix(p, "/") {
+		first, rest, _ := strings.Cut(p, "/")
+		host := first
+		if h, _, err := net.SplitHostPort(first); err == nil {
+			host = h
+		}
+		host = strings.TrimSuffix(strings.ToLower(host), ".")
+		for _, d := range domains {
+			if d != "" && host == d {
+				p = rest
+				break
+			}
+		}
+	}
+	// 折叠连续的 "/"，并保证以 "/" 开头
+	out := make([]byte, 1, len(p)+1)
+	out[0] = '/'
+	for i := 0; i < len(p); i++ {
+		if p[i] == '/' && out[len(out)-1] == '/' {
+			continue
+		}
+		out = append(out, p[i])
+	}
+	if len(out) == 1 {
+		return ""
+	}
+	return string(out)
+}
+
+// checkEntryPath 校验规范化之后的个性路径。空串合法（没填）。
+//
+// 只收 RFC 3986 的非保留字符（字母、数字、- . _ ~）与段分隔符 "/"：
+//   - 不收 "?" "#"——它们会把探测 URL 拆成查询串或片段，后端看到的路径就不是填的那个；
+//   - 不收 "%"——编码形式与解码形式在不同后端的比较口径不一，Passw 比的是解码后的路径；
+//   - 不收 "." / ".." 段与空段（"//"）——规范化之后会变成另一个路径，"//x" 开头还会被当成协议相对地址。
+func checkEntryPath(p string) error {
+	// 单独一个 "/" 与没填等价（规范化会把它变成空串；导入的备份不经规范化，这里一并放行，
+	// 免得报一句对不上号的「不能包含连续的 /」）。
+	if p == "" || p == "/" {
+		return nil
+	}
+	if len(p) > maxEntryPathLen {
+		return fmt.Errorf("长度不能超过 %d 个字符", maxEntryPathLen)
+	}
+	if !strings.HasPrefix(p, "/") {
+		return fmt.Errorf("须以 / 开头")
+	}
+	segs := strings.Split(strings.TrimSuffix(p[1:], "/"), "/")
+	for _, seg := range segs {
+		if seg == "" {
+			return fmt.Errorf("不能包含连续的 /")
+		}
+		if seg == "." || seg == ".." {
+			return fmt.Errorf("不能包含 . 或 .. 路径段")
+		}
+		for i := 0; i < len(seg); i++ {
+			c := seg[i]
+			ok := c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' ||
+				c == '-' || c == '.' || c == '_' || c == '~'
+			if !ok {
+				return fmt.Errorf("只能包含字母、数字、- . _ ~ 与 /")
+			}
+		}
+	}
+	return nil
 }
 
 // normalizeWebFamily 将 Web 服务地址族归一化为聚合键（与 webservice 模块 Reload 的聚合口径一致）：
@@ -796,6 +934,8 @@ func normalizeWOL(d *config.WOLDevice) {
 	// 网卡名首尾空白必须去掉：它要和 net.Interface.Name 精确比对，
 	// 一个尾随空格就会让「指定网卡」变成「网卡不存在」，而界面上看不出区别。
 	d.Interface = strings.TrimSpace(d.Interface)
+	// 检测地址同理只去首尾空白；格式不对（带了 http://、端口等）由 validateWOL 报错，不静默改写。
+	d.Host = strings.TrimSpace(d.Host)
 	if d.Schedule.Mode == "range" {
 		d.Schedule.Count = 0
 	} else if d.Schedule.Count < 1 {
@@ -818,6 +958,9 @@ func normalizeWOL(d *config.WOLDevice) {
 // 两种触发方式各自只校验自己用得到的字段（见 config.WOLSchedule）：
 // 固定时间用「时间 + 一秒内发包次数」，时间范围用「起止时间 + 发送间隔」。
 func validateWOL(_ *config.Config, d config.WOLDevice) error {
+	if err := wol.ValidateHost(d.Host); err != nil {
+		return err
+	}
 	if err := wol.ValidateTarget(d); err != nil {
 		return err
 	}
@@ -868,6 +1011,14 @@ type deviceRow struct {
 	LastWakeAt int64  `json:"lastWakeAt"`
 	LastResult string `json:"lastResult"`
 	WakeCount  int64  `json:"wakeCount"`
+	// Presence 在线状态（见 wol.Presence），同样只在内存里。列表页本来就 3 秒刷新一次，
+	// 拼在这里就不必为它再开一条轮询。
+	Presence wol.Presence `json:"presence"`
+}
+
+// presenceSource 列表行要用的在线状态来源；*wol.Module 实现它，且对 nil 接收者安全。
+type presenceSource interface {
+	Presence(id string) wol.Presence
 }
 
 // wolResource 网络唤醒的 CRUD 定义。单独成函数是为了让测试能拿到与线上**同一份**定义：
@@ -876,6 +1027,11 @@ type deviceRow struct {
 // stats 可以是 nil：runstats.Store 的方法对 nil 接收者是安全的（写入空操作、读出零值），
 // 于是不带统计库的测试也能用这份定义，列表里那三个数一律是 0。
 func wolResource(stats *runstats.Store) resource[config.WOLDevice] {
+	return wolResourceWith(stats, nil)
+}
+
+// wolResourceWith 同 wolResource，额外带上在线状态来源（线上传 WOL 模块；nil 时状态一律为空）。
+func wolResourceWith(stats *runstats.Store, pres presenceSource) resource[config.WOLDevice] {
 	return resource[config.WOLDevice]{
 		get:      func(c *config.Config) []config.WOLDevice { return c.WOLDevices },
 		set:      func(c *config.Config, v []config.WOLDevice) { c.WOLDevices = v },
@@ -896,6 +1052,9 @@ func wolResource(stats *runstats.Store) resource[config.WOLDevice] {
 					LastWakeAt: st.LastAt,
 					LastResult: st.LastText,
 					WakeCount:  st.Count,
+				}
+				if pres != nil {
+					out[i].Presence = pres.Presence(source[i].ID)
 				}
 			}
 			return out
@@ -1123,23 +1282,37 @@ func (s *Server) registerResourceRoutes(g *gin.RouterGroup) {
 			}
 			return out
 		},
+		// 占位符还原成已存的值；还原不了的（新建、找不到这条、或那一项原本就没有）一律丢掉，
+		// 不能把 "******" 当成密钥存下去——那样界面上看着是"已设置"，调用服务商 API 时
+		// 才以鉴权失败的形式冒出来。
+		//
+		// 换了服务商（Provider）就不还原：同一个字段名在两家服务商那里不是同一份凭证，
+		// 原样沿用等于把 A 家的密钥发给 B 家的 API。
 		normalize: func(c *config.Credential) {
-			if c.ID == "" || len(c.Secrets) == 0 {
+			if len(c.Secrets) == 0 {
 				return
 			}
-			cfg := s.deps.Config.Snapshot()
-			for _, existing := range cfg.Credentials {
-				if existing.ID != c.ID {
-					continue
-				}
-				for k, v := range c.Secrets {
-					if v == "******" {
-						if old, ok := existing.Secrets[k]; ok {
-							c.Secrets[k] = old
-						}
+			var existing *config.Credential
+			if c.ID != "" {
+				cfg := s.deps.Config.Snapshot()
+				for i := range cfg.Credentials {
+					if cfg.Credentials[i].ID == c.ID {
+						existing = &cfg.Credentials[i]
+						break
 					}
 				}
-				return
+			}
+			for k, v := range c.Secrets {
+				if v != maskedSecret {
+					continue
+				}
+				if existing != nil && existing.Provider == c.Provider {
+					if old, ok := existing.Secrets[k]; ok {
+						c.Secrets[k] = old
+						continue
+					}
+				}
+				delete(c.Secrets, k)
 			}
 		},
 	})
@@ -1198,15 +1371,27 @@ func (s *Server) registerResourceRoutes(g *gin.RouterGroup) {
 		modLabel: "Web 服务",
 		enabled:  func(t *config.WebService) bool { return t.Enabled },
 		itemName: func(t *config.WebService) string { return t.Name },
+		// 子项的自定义请求头与 Basic 口令哈希是凭证：列表脱敏、保存时按占位符还原（审计 S-01，
+		// 见 webservice_secrets.go）。
+		list: maskWebServices,
 		// 子项 ID 由客户端提供，补齐并去重之后再走后面的补默认值（见 normalizeWebChildIDs）。
+		// 占位符的还原必须排在 normalizeWebService 之前：后者会把不是哈希的口令当明文哈希一遍，
+		// 先跑它就把 "******" 存成了站点口令。
 		normalize: func(ws *config.WebService) {
-			normalizeWebChildIDs(s.deps.Config.Snapshot(), ws)
+			cfg := s.deps.Config.Snapshot()
+			normalizeWebChildIDs(cfg, ws)
+			if dropped := restoreWebServiceSecrets(cfg, ws); len(dropped) > 0 && s.deps.Log != nil {
+				s.deps.Log.Warn("Web 服务子项的后端主机已更换，原有的自定义请求头没有沿用到新主机上",
+					"service", ws.Name, "headers", strings.Join(dropped, "、"))
+			}
 			normalizeWebService(ws)
 		},
 		// 静态站点根目录要和本进程实际的数据目录比，所以这里得把它带进去。
 		validate: func(cfg *config.Config, ws config.WebService) error {
 			return validateWebService(cfg, ws, s.deps.DataDir)
 		},
+		// 引入新的静态根目录要先验密码（审计 N-03，见 static_root_auth.go）。
+		authorize: s.authorizeStaticRoots,
 		// 条数上限：一个父项就是一条监听，且每次保存都要把涉及的监听重建一遍
 		//（原因见 config.MaxWebServices）。子项数另有一道闸，见 validateWebService。
 		maxCount: config.MaxWebServices,
@@ -1243,7 +1428,13 @@ func (s *Server) registerResourceRoutes(g *gin.RouterGroup) {
 		maxCount: config.MaxForwardRules,
 		validate: validateForward,
 	})
-	registerCRUD(s, g, "wol", wolResource(s.deps.Stats))
+	// s.deps.WOL 为 nil 时不能直接当接口传：带类型的 nil 接口不等于 nil，
+	// 好在 (*wol.Module).Presence 对 nil 接收者本来就安全，这里显式判一次只为读起来不费劲。
+	var pres presenceSource
+	if s.deps.WOL != nil {
+		pres = s.deps.WOL
+	}
+	registerCRUD(s, g, "wol", wolResourceWith(s.deps.Stats, pres))
 	registerCRUD(s, g, "crontasks", resource[config.CronTask]{
 		get:      func(c *config.Config) []config.CronTask { return c.CronTasks },
 		set:      func(c *config.Config, v []config.CronTask) { c.CronTasks = v },
@@ -1448,6 +1639,15 @@ func registerCRUD[T any](s *Server, g *gin.RouterGroup, name string, r resource[
 				return
 			}
 		}
+		// 新建的条目还没有 ID：请求体里带的那个是客户端给的，normalize 之前就清掉。
+		//
+		// normalize 普遍靠 ID 去配置里找"这条现在长什么样"——还原脱敏占位符、沿用已存的规则、
+		// 判断子项 ID 是不是自己的。原先 ID 要等 normalize、validate 都跑完才由 setID 换成新的，
+		// 于是 POST 一个 {"id":"<别人的 ID>", …, "token":"******"}：占位符被还原成那一条的
+		// 真实凭证、复制进一条新建的条目里（Web 服务、凭证、ACME 账户、接收器、通知目标都中）；
+		// Web 服务还会因此把对方的子项当成"自己的"，让两条服务的子项 ID 撞在一起。
+		// 清掉之后每个 normalize 看到的都是"新建、没有可还原的值"，与界面上的新建完全一致。
+		r.setID(&item, "")
 		if r.normalize != nil {
 			r.normalize(&item)
 		}
@@ -1479,13 +1679,19 @@ func registerCRUD[T any](s *Server, g *gin.RouterGroup, name string, r resource[
 					return
 				}
 			}
+			if r.authorize != nil {
+				if err := r.authorize(c, cfg, &item); err != nil {
+					vErr = err
+					return
+				}
+			}
 			r.set(cfg, append(r.get(cfg), item))
 		}); err != nil {
 			respondError(c, http.StatusInternalServerError, "保存失败")
 			return
 		}
 		if vErr != nil {
-			respondError(c, http.StatusBadRequest, vErr.Error())
+			respondError(c, errStatus(vErr, http.StatusBadRequest), vErr.Error())
 			return
 		}
 		s.afterChange()
@@ -1551,6 +1757,12 @@ func registerCRUD[T any](s *Server, g *gin.RouterGroup, name string, r resource[
 					return
 				}
 			}
+			if r.authorize != nil {
+				if err := r.authorize(c, cfg, &item); err != nil {
+					vErr = err
+					return
+				}
+			}
 			old = list[idx]
 			list[idx] = item
 			r.set(cfg, list)
@@ -1563,7 +1775,7 @@ func registerCRUD[T any](s *Server, g *gin.RouterGroup, name string, r resource[
 			return
 		}
 		if vErr != nil {
-			respondError(c, http.StatusBadRequest, vErr.Error())
+			respondError(c, errStatus(vErr, http.StatusBadRequest), vErr.Error())
 			return
 		}
 		s.afterChange()
@@ -1704,7 +1916,7 @@ func registerCRUD[T any](s *Server, g *gin.RouterGroup, name string, r resource[
 			return
 		}
 		if vErr != nil {
-			respondError(c, http.StatusBadRequest, vErr.Error())
+			respondError(c, errStatus(vErr, http.StatusBadRequest), vErr.Error())
 			return
 		}
 		if !found {

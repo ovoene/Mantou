@@ -323,6 +323,36 @@ func (m *Manager) Replace(cfg *Config) error {
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	return m.replaceLocked(cfg)
+}
+
+// ReplaceFunc 与 Replace 相同，但新配置由 build 在**写锁内**基于当前配置的深拷贝算出。
+//
+// 给"耗时较长、且只改一部分模块"的整体替换用（选择性导入备份）：那条路在锁外读一份基准、
+// 再做证书目录切换、端口试绑这类慢速 I/O，最后整份 Replace。窗口期内别处落盘的改动
+// （另一个标签页保存、ACME 续期回写配置）会被那份旧基准整个盖掉（审计 L-02）。
+// 改成在锁内拿最新配置重新合并，未选中的模块就一定是此刻的现值。
+//
+// build 返回 error 时不落盘、不换内存，原样返回该 error。build 内不得再调用 Manager 的任何方法（会死锁）。
+func (m *Manager) ReplaceFunc(build func(cur *Config) (*Config, error)) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	cur, err := m.cfg.clone()
+	if err != nil {
+		return err
+	}
+	cfg, err := build(cur)
+	if err != nil {
+		return err
+	}
+	if cfg == nil {
+		return fmt.Errorf("配置为空")
+	}
+	return m.replaceLocked(cfg)
+}
+
+// replaceLocked 是 Replace / ReplaceFunc 的公共部分；调用方须持有 m.mu 写锁。
+func (m *Manager) replaceLocked(cfg *Config) error {
 	migrate(cfg)
 	// 安全：导入的配置一律忽略其 JWTSecret，强制沿用当前运行中（或重新生成）的密钥，
 	// 防止攻击者构造「已知 JWTSecret」的备份导入后伪造会话令牌实现持久化账户接管。
@@ -729,6 +759,7 @@ func defaultAppearance() Appearance {
 			Sidebar: "expanded",
 			Density: "comfortable",
 		},
+		Mascot: "cat",
 	}
 }
 

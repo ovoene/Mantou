@@ -36,7 +36,7 @@ cd "$(dirname "$0")"
 # 默认版本号：发布时由 release.sh 第 8 步同步成刚发布的那一版，所以打包时直接回车
 # 就是"和最近一次发布同一个版本号"。手动改这一行也可以。
 # 这一行的写法要保持 DEFAULT_VERSION="Ver x.y.z"，release.sh 按这个格式查找与替换。
-DEFAULT_VERSION="Ver 1.0.12"
+DEFAULT_VERSION="Ver 1.0.13"
 
 APP="mantou"
 BIN_DIR="bin"
@@ -190,7 +190,27 @@ fi
 # 一次打包就可能把没人审过的依赖变更带上 GitHub。
 echo
 info "[1/3] 构建前端……"
-(cd web && npm ci && npm run build:only)
+# npm ci 第一步是删掉整个 web/node_modules。Windows 上被进程加载着的原生模块（.node）删不掉，
+# 最常见的是本项目的前端开发服务器（npm run dev / vite）还开着：它加载着 rolldown 的原生绑定，
+# npm ci 几秒钟就以 EPERM 失败，而那段英文报错很难看出是"开发服务器没关"。
+# 所以把 npm ci 的输出留一份，失败时认出这种情况、用中文说清楚该怎么做。
+NPM_LOG="$(mktemp)"
+if (cd web && npm ci) 2>&1 | tee "$NPM_LOG"; then
+  rm -f "$NPM_LOG"
+else
+  echo
+  if grep -Eq 'EPERM|EBUSY' "$NPM_LOG"; then
+    err "web/node_modules 里有文件正被别的程序占用，npm ci 删不掉它（EPERM / EBUSY）。"
+    err "多半是本项目的前端开发服务器（npm run dev / vite）还开着——请先关掉它，再重新运行打包。"
+    err "若没有开发服务器在跑，再检查是否有编辑器、杀毒软件或其它终端占着 web 目录。"
+  else
+    err "安装前端依赖（npm ci）失败，详见上面 npm 的输出。"
+  fi
+  rm -f "$NPM_LOG"
+  # npm 在 Windows 上的退出码是把负的 errno 截断出来的怪数（实测 127），不往外传，统一按 1 失败。
+  exit 1
+fi
+(cd web && npm run build:only)
 
 # ---------- 5. 自更新签名：编译签名工具，确保 Ed25519 密钥对存在 ----------
 # 第一次运行会随机生成密钥对并打印公钥；私钥存在 update-signing.key（绝不能提交或外传）。

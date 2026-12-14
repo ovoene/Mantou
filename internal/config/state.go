@@ -218,7 +218,7 @@ func stripRuntimeState(c *Config) {
 // 避免为一次落盘做整份配置的 JSON 深拷贝。需要复制的有三类：
 //   - 运行态清零涉及的切片（DDNS/Forwards/CronTasks/Certs）；
 //   - 敏感字段加密涉及的 Credentials 与 ACMEAccounts，以及带凭证字段的
-//     WebhookReceivers/NotifyTargets（见 secret.go）；
+//     WebhookReceivers/NotifyTargets/WebServices（子项的个性路径与请求头，见 secret.go）；
 //   - 上述两类里带 map 字段的条目，还要克隆 map 本身——map 是引用类型，不克隆就会把
 //     内存中的明文原地换成密文。Credentials.Secrets 若漏了，之后 DDNS 拿去更新解析的
 //     就是一段密文；NotifyTarget.Headers 若漏了，之后投递时带出去的 Authorization
@@ -246,6 +246,24 @@ func configForDisk(c *Config) *Config {
 		for i, t := range c.NotifyTargets {
 			t.Headers = maps.Clone(t.Headers)
 			out.NotifyTargets[i] = t
+		}
+	}
+	// Web 服务子项的个性路径与自定义请求头要加密（见 secret.go）。子项是嵌在父项里的切片，
+	// 两层都得复制：只复制外层的话，out.WebServices[i].Children 与内存配置仍共用同一个底层数组，
+	// 加密会把内存里的个性路径原地换成密文——探测随即去敲 "/enc:v1:…"，面板也显示一段乱码。
+	// Headers 是 map，同 NotifyTarget：漏了克隆，反代转发给后端的请求头就是一段 enc:v1: 文本。
+	if c.WebServices != nil {
+		out.WebServices = make([]WebService, len(c.WebServices))
+		for i, ws := range c.WebServices {
+			if ws.Children != nil {
+				kids := make([]WebChild, len(ws.Children))
+				for j, ch := range ws.Children {
+					ch.Headers = maps.Clone(ch.Headers)
+					kids[j] = ch
+				}
+				ws.Children = kids
+			}
+			out.WebServices[i] = ws
 		}
 	}
 	stripRuntimeState(&out)

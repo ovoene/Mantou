@@ -226,6 +226,20 @@ export interface WebAccessLog {
 // 网络唤醒候选网卡（后端 wol.InterfaceInfo）。
 // auto 标记「自动」模式实际会用到的网卡：虚拟网卡（容器网桥/虚拟机/隧道）与公网网卡
 // 都被排除——往它们广播既唤不醒设备，又会把目标 MAC 送给容器对端或同机房邻居。
+// 一条登录会话（「登录设备」列表的一行，见后端 sessionInfo）。时间均为 Unix 秒。
+export interface LoginSession {
+  id: string
+  current: boolean
+  createdAt: number
+  lastActiveAt: number
+  lastSeenAt: number
+  expiresAt: number
+  loginIp: string
+  lastIp: string
+  userAgent: string
+  closing: boolean
+}
+
 export interface WOLInterface {
   name: string
   ip: string
@@ -276,6 +290,8 @@ export const actions = {
   providers: () => api.get<{ dns: ProviderInfo[] }>(`/meta/providers`),
   // 网络唤醒候选网卡。挂在 /meta 下而非 /wol/interfaces：后者与 /wol/:id 在后端路由树同层冲突。
   wolInterfaces: () => api.get<WOLInterface[]>(`/meta/wol-interfaces`),
+  // 让后端马上探一轮在线状态（打开唤醒页时调一次）。只投递信号，结果随列表下一次刷新带回。
+  wolProbe: () => api.post<{ ok: boolean }>(`/meta/wol-probe`, undefined, { silent: true }),
   // 检查更新。force=true 时附加 ?force=1 跳过后端 30 分钟缓存，
   // 用于「检查更新」按钮：确保断网/限流等瞬态不可达状态不被缓存挡住，点按钮立即重连检测。
   updateCheck: (force?: boolean) =>
@@ -283,12 +299,20 @@ export const actions = {
   // 上传更新包前验一次当前密码；通过后这条会话拿到一份一次性授权，供紧接着的那一次上传用。
   selfUpdateAuth: (account: string, password: string) =>
     api.post<SelfUpdateAuth>(`/meta/self-update/auth`, { account, password }),
+  // 保存引入新静态根目录的 Web 服务之前验一次密码（见后端 static_root_auth.go），
+  // 换来的一次性授权由紧接着的那一次保存用掉；返回形状与上传更新包前那次相同。
+  staticRootAuth: (account: string, password: string) =>
+    api.post<SelfUpdateAuth>(`/meta/static-root/auth`, { account, password }),
   // 上传 tar.gz 更新包执行自更新（非 Windows 生效）。
   selfUpdate: (form: FormData) =>
     api.raw.post(`/meta/self-update`, form, {
       headers: { 'Content-Type': 'multipart/form-data' },
       timeout: UPLOAD_TIMEOUT_MS,
     }),
+  // 登录设备：仍有效的会话列表（当前会话排第一），以及踢下线 / 注销其他所有设备。
+  listSessions: () => api.get<{ sessions: LoginSession[]; now: number }>(`/auth/sessions`),
+  revokeSession: (id: string) => api.post<{ ok: boolean }>(`/auth/sessions/revoke`, { id }),
+  revokeOtherSessions: () => api.post<{ ok: boolean; revoked: number }>(`/auth/sessions/revoke-others`),
   // 修改账户：可选改用户名 + 改密码（改密码需验旧密码）。
   changeAccount: (payload: { username?: string; oldPassword: string; newPassword?: string }) =>
     api.post<{ ok: boolean; usernameChanged: boolean; passwordChanged: boolean }>(`/auth/account`, payload),

@@ -1,7 +1,9 @@
 package server
 
 import (
+	"context"
 	"net"
+	"runtime"
 	"sync"
 	"time"
 
@@ -359,6 +361,38 @@ func (a *accountThrottle) reset() {
 	a.next = time.Time{}
 	a.mu.Unlock()
 }
+
+// loginHashGate 同时进行的登录口令校验（bcrypt，单次约百毫秒满核）最多几路（审计 R-03）。
+//
+// accountThrottle 只数**已落账**的失败，loginLimiter 只管单个来源的在途数；两者都挡不住
+// "很多来源同一瞬间各打一枪"——那一批在第一条 bcrypt 算完前全部放行，并发多少就同时算多少。
+// 面板连接上限（maxPanelConns=512）是唯一的天花板，512 路 bcrypt 足以让小设备卡死好几秒。
+// 按核数给名额：真实管理员的登录本来就是零星的，排队最多等 loginHashWait 就回 429。
+var loginHashGate = make(chan struct{}, max(2, runtime.NumCPU()))
+
+const loginHashWait = 5 * time.Second
+
+// acquireLoginHash 占一个口令校验名额；请求被取消或等满 loginHashWait 仍没排上时返回 false。
+func acquireLoginHash(ctx context.Context) bool {
+	select {
+	case loginHashGate <- struct{}{}:
+		return true
+	default:
+	}
+	t := time.NewTimer(loginHashWait)
+	defer t.Stop()
+	select {
+	case loginHashGate <- struct{}{}:
+		return true
+	case <-ctx.Done():
+		return false
+	case <-t.C:
+		return false
+	}
+}
+
+// releaseLoginHash 归还 acquireLoginHash 占下的名额。
+func releaseLoginHash() { <-loginHashGate }
 
 // limitIP 把来源地址归成限流用的分桶：IPv4 原样，IPv6 取 /64（审计 N-02）。
 // 一个 IPv6 用户通常拿到的就是一整个 /64，按单个地址计数等于给了他 2^64 次机会。

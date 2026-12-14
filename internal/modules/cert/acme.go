@@ -181,12 +181,51 @@ func (i *acmeIssuer) newACMETransport(directoryURL string, blockPrivate bool) *h
 	guard, viaProxy := acmeGuardDial(directoryURL, blockPrivate, http.ProxyFromEnvironment)
 	if guard {
 		dialer.Control = netguard.DialControl
-	} else if viaProxy != nil && i.log != nil {
-		i.log.Warn("内网防护对本次 ACME 签发不生效：该目录地址经代理出网，拨号目标是代理而非 CA",
-			"directory", directoryURL, "proxy", viaProxy.Host)
+	} else {
+		// 内网防护关着（或经代理出网）时也始终拦链路本地（审计 S-03），与 netguard 共享出站
+		// 和 Web 服务反代同一口径：169.254.169.254 上挂着云主机的临时凭证，
+		// 一个自定义 ACME 目录地址、或目录里返回的 newOrder 之类链接指过去，签发流程就会去请求它。
+		// 内网 CA（192.168.x.x 之类）照旧放行——那是关掉内网防护的正当理由。
+		// 经代理时这个钩子只看得到代理地址，所以代理选择那一步也补一道 IP 字面量检查。
+		dialer.Control = netguard.BlockLinkLocal
+		tr.Proxy = acmeProxyBlockingLinkLocal
+		if viaProxy != nil && i.log != nil {
+			i.log.Warn("内网防护对本次 ACME 签发不生效：该目录地址经代理出网，拨号目标是代理而非 CA",
+				"directory", directoryURL, "proxy", viaProxy.Host)
+		}
 	}
 	tr.DialContext = dialer.DialContext
 	return tr
+}
+
+// acmeCheckRedirect 是 ACME 客户端的跳转策略：只跟着跳到 https 地址，其余（跳数上限、
+// 换主机时摘掉自定义请求头）与 netguard.CheckRedirect 一致。
+//
+// 不设这个钩子时用的是标准库的默认策略，它会跟着 https → http 的跳转走（审计 S-03）：
+// caDirectoryURL 强制目录地址用 https，可目录或任何一个接口回一个 302 http://…，
+// 之后带账户签名的请求与 CA 的回应就都在明文里传——能篡改明文的人可以换掉目录里的
+// 各个接口地址、改写挑战内容。RFC 8555 本身不用跳转，正规 CA 不会因此受影响。
+func acmeCheckRedirect(req *http.Request, via []*http.Request) error {
+	if req.URL == nil || req.URL.Scheme != "https" {
+		target := ""
+		if req.URL != nil {
+			target = netguard.RedactURL(req.URL.String())
+		}
+		return fmt.Errorf("ACME 服务端把请求重定向到了非 HTTPS 地址 %s，已拒绝跟随", target)
+	}
+	return netguard.CheckRedirect(req, via)
+}
+
+// acmeProxyBlockingLinkLocal 是 http.ProxyFromEnvironment 加一道链路本地检查：
+// 走代理时 Dialer.Control 只看得到代理地址，目标是链路本地的 IP 字面量就在选代理之前拒绝。
+func acmeProxyBlockingLinkLocal(req *http.Request) (*url.URL, error) {
+	if req != nil && req.URL != nil {
+		if ip := net.ParseIP(strings.Trim(req.URL.Hostname(), "[]")); ip != nil && netguard.IsLinkLocal(ip) {
+			return nil, fmt.Errorf("%w：目标 %s 属于链路本地地址段（各家云的实例元数据端点就在这一段上）",
+				netguard.ErrLinkLocalBlocked, ip.String())
+		}
+	}
+	return http.ProxyFromEnvironment(req)
 }
 
 // acmeGuardDial 决定本次 ACME 出站是否挂内网防护钩子。
@@ -302,7 +341,7 @@ func (i *acmeIssuer) Issue(ctx context.Context, c config.Certificate, account *c
 		Key:          accountKey,
 		DirectoryURL: directoryURL,
 		UserAgent:    "mantou",
-		HTTPClient:   &http.Client{Transport: acmeTransport},
+		HTTPClient:   &http.Client{Transport: acmeTransport, CheckRedirect: acmeCheckRedirect},
 	}
 
 	// 注册（或复用已存在的）账户。

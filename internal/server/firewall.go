@@ -245,7 +245,7 @@ func (f *panelFirewall) isBanned(ip net.IP) bool {
 	defer f.mu.Unlock()
 	now := time.Now()
 	f.sweepLocked(now)
-	e := f.bans[ipx.Key(ip)]
+	e := f.bans[ipx.BanKey(ip)]
 	return e != nil && now.Before(e.until)
 }
 
@@ -290,7 +290,7 @@ func (f *panelFirewall) strike(l *fwLists, ip net.IP, display string) bool {
 	now := time.Now()
 	f.sweepLocked(now)
 
-	k := ipx.Key(ip)
+	k := ipx.BanKey(ip)
 	e := f.bans[k]
 	if e == nil {
 		if len(f.bans) >= f.maxEntries(l) {
@@ -301,7 +301,7 @@ func (f *panelFirewall) strike(l *fwLists, ip net.IP, display string) bool {
 			// **一条正在生效的封禁被提前解除**。让新来的少数一次，比让已确认的攻击者
 			// 提前放出来要安全。上限本身仍是硬的，内存不会因此增长。
 			f.evictLocked(now)
-			if len(f.bans) >= f.maxEntries(l) {
+			if len(f.bans) >= f.maxEntries(l) && !f.evictCountingLocked(now) {
 				return false
 			}
 		}
@@ -362,6 +362,35 @@ func (f *panelFirewall) evictLocked(now time.Time) {
 	}
 	f.bans = mapx.ShrinkSparse(f.bans, &f.peak, fwBanShrinkFloor)
 	f.size.Store(int32(len(f.bans)))
+}
+
+// evictCountingLocked 表满、且 evictLocked 清不出已失效条目时，淘汰一条**未在封禁中**、
+// 计数开始得最早的条目，返回是否淘汰了；调用方须持有 f.mu。
+//
+// 原先表满就放弃给新来源记账，理由是"不能让已确认的攻击者提前放出来"——这条仍然成立，
+// 所以生效中的封禁一条都不动。但只在计数窗口里、一次封禁都还没触发的条目也一并受保护，
+// 就给了另一条路：用许多来源各超限一次把表钉满，之后真正的高频来源再也建不了账、
+// 永远不会被封（审计 R-02）。这类条目被挤掉的代价只是"那个来源少记几次"，可以自愈。
+func (f *panelFirewall) evictCountingLocked(now time.Time) bool {
+	var (
+		victim [16]byte
+		oldest time.Time
+		found  bool
+	)
+	for k, e := range f.bans {
+		if now.Before(e.until) {
+			continue
+		}
+		if !found || e.firstHit.Before(oldest) {
+			victim, oldest, found = k, e.firstHit, true
+		}
+	}
+	if !found {
+		return false
+	}
+	delete(f.bans, victim)
+	f.size.Store(int32(len(f.bans)))
+	return true
 }
 
 // fwBanView 一条封禁记录的对外视图（设置页展示用）。
@@ -449,13 +478,13 @@ func (f *panelFirewall) clearBans() int {
 
 // unban 解除单个 IP 的封禁与计数，返回它此前是否确实被封着。
 func (f *panelFirewall) unban(raw string) bool {
-	ip := net.ParseIP(raw)
+	ip := ipx.ParseBanTarget(raw)
 	if ip == nil {
 		return false
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	k := ipx.Key(ip)
+	k := ipx.BanKey(ip)
 	e := f.bans[k]
 	if e == nil {
 		return false
@@ -626,9 +655,15 @@ func (s *Server) firewallGuard() gin.HandlerFunc {
 			writeFirewallRejected(c)
 			return
 		}
-		if !f.allowRate(lists, who) {
-			if f.strike(lists, ip, who) {
-				f.logBan(who, lists.fw.AutoBanMinutes)
+		// 限流与自动封禁按分桶记账（IPv6 取 /64，审计 R-02）：按整址记的话，
+		// 一个 /64 里换个后缀就是一个满额的新令牌桶、一条从零开始的封禁计数。
+		bucket := who
+		if ip != nil {
+			bucket = ipx.BucketString(ip)
+		}
+		if !f.allowRate(lists, bucket) {
+			if f.strike(lists, ip, bucket) {
+				f.logBan(bucket, lists.fw.AutoBanMinutes)
 			}
 			writeFirewallThrottled(c)
 			return

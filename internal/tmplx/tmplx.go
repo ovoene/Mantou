@@ -26,6 +26,7 @@ import (
 	"text/template"
 	"text/template/parse"
 	"time"
+	"unicode/utf8"
 
 	"mantou/internal/strutil"
 )
@@ -76,6 +77,9 @@ var ErrTooLarge = errors.New("渲染结果超出长度上限")
 //
 // 10 万次：一条正常告警里的列表是几十到几百行，嵌套两层也远到不了；
 // 而 10 万次空转只是几十到一两百毫秒量级，64 路并发同时撞上限仍然可控。
+//
+// 计步只管"次数"，每一步里做了多少事由另外两道闸管：函数调用的字节记账（MaxRenderWork）
+// 与墙钟上限（renderTimeout），见 meter.go。
 const MaxRangeSteps = 100_000
 
 // stepFunc 是注入到 range 循环体里的计步函数名。名字刻意取得不像用户会写的函数；
@@ -85,7 +89,7 @@ const stepFunc = "__mantouRangeStep"
 // errStepBudget 循环次数超出 MaxRangeSteps；errOutputCap 输出写满 MaxRenderBytes。
 // 两者都只在包内用来中止 Execute，对外统一折成 ErrTooLarge（文本仍可用、带截断标记）。
 var (
-	errStepBudget = errors.New("模板循环次数超出上限")
+	errStepBudget = errors.New("模板循环或子模板调用次数超出上限")
 	errOutputCap  = errors.New("渲染输出已写满上限")
 )
 
@@ -93,8 +97,11 @@ var (
 func noopStep() (string, error) { return "", nil }
 
 // Compile 解析一个模板。name 只用于错误信息定位。
+//
+// 这里登记的函数表都是不记账的静态版本（nil 账本），只为让解析认得函数名；
+// 执行时 Render 换上按次绑定账本的版本。
 func Compile(name, text string) (*template.Template, error) {
-	t, err := template.New(name).Funcs(funcMap).Funcs(template.FuncMap{stepFunc: noopStep}).
+	t, err := template.New(name).Funcs(guardedBuiltins).Funcs(funcMap).Funcs(template.FuncMap{stepFunc: noopStep}).
 		Option("missingkey=default").Parse(text)
 	if err != nil {
 		return nil, err
@@ -106,7 +113,21 @@ func Compile(name, text string) (*template.Template, error) {
 }
 
 // instrumentRanges 在 t（以及它 define 出来的全部子模板）的每个 range 循环体开头
-// 插入一次 {{__mantouRangeStep}}。
+// 插入一次 {{__mantouRangeStep}}；每个模板（含主模板）的正文开头也插一次。
+//
+// 子模板那一处管的是不带 range 的递归（复审新增）：
+//
+//	{{define "a"}}{{if .}}{{template "a" (slice . 1)}}{{template "a" (slice . 1)}}{{end}}{{end}}
+//	{{template "a" "（40 个字符）"}}
+//
+// 每层调自己两次、靠 slice 逐层缩短参数收敛，深度只有 40，远不到标准库 10 万层的递归上限，
+// 却要执行 2^40 次子模板调用。一个字节都不输出（输出上限管不住），也没有 range（计步管不住），
+// 于是一次渲染就把一个核钉死，而渲染没有超时、也不可取消。
+// 给每次子模板调用记一步，与循环共用 MaxRangeSteps 这份预算，就一起被收住了。
+//
+// 主模板同样要计：它也能按自己的名字被 {{template}} 递归调起（{{template "主模板名" …}}），
+// 早先以为"主模板只执行一次"而把它豁免，结果同样的 2^n 递归换成主模板来写就不受任何约束
+// ——实测 2^20 次调用跑了 36 秒、一个错都不报。正常执行时它只多花一步。
 //
 // 插入的结点取自单独解析的一小段模板，而不是手工拼 parse 结点：
 // 结点里有未导出的字段（所属的 Tree），手拼的结点在报错定位时会缺上下文。
@@ -120,6 +141,7 @@ func instrumentRanges(t *template.Template) error {
 	for _, sub := range t.Templates() {
 		if sub.Tree != nil && sub.Tree.Root != nil {
 			injectStep(sub.Tree.Root, stepNode)
+			sub.Tree.Root.Nodes = append([]parse.Node{stepNode}, sub.Tree.Root.Nodes...)
 		}
 	}
 	return nil
@@ -212,20 +234,14 @@ func Render(t *template.Template, data any) (text string, missing int, err error
 	if t == nil {
 		return "", 0, errors.New("模板未编译")
 	}
-	// 每次执行用一份克隆绑定自己的计数器：模板是编译一次、多协程并发执行的，
-	// 计数器挂在共享模板上就会串台。Clone 只复制名字空间与函数表，语法树共享，代价很小。
+	// 每次执行用一份克隆绑定自己的账本：模板是编译一次、多协程并发执行的，
+	// 账本挂在共享模板上就会串台。Clone 只复制名字空间与函数表，语法树共享，代价很小。
 	run, cerr := t.Clone()
 	if cerr != nil {
 		return "", 0, cerr
 	}
-	steps := 0
-	run.Funcs(template.FuncMap{stepFunc: func() (string, error) {
-		steps++
-		if steps > MaxRangeSteps {
-			return "", errStepBudget
-		}
-		return "", nil
-	}})
+	m := newMeter()
+	run.Funcs(newGuarded(m)).Funcs(newFuncs(m)).Funcs(template.FuncMap{stepFunc: m.step})
 	var sb strings.Builder
 	w := &capWriter{sb: &sb, limit: MaxRenderBytes}
 	execErr := run.Execute(w, data)
@@ -241,6 +257,10 @@ func Render(t *template.Template, data any) (text string, missing int, err error
 		return out + "\n…（内容过长已截断）", missing, ErrTooLarge
 	case errors.Is(execErr, errStepBudget):
 		return out + "\n…（模板循环次数过多，已中止）", missing, ErrTooLarge
+	case errors.Is(execErr, errWorkBudget):
+		return out + "\n…（模板处理的数据量过大，已中止）", missing, ErrTooLarge
+	case errors.Is(execErr, errDeadline):
+		return out + "\n…（模板执行时间过长，已中止）", missing, ErrTooLarge
 	case execErr != nil:
 		return out, missing, execErr
 	}
@@ -287,58 +307,12 @@ func (w *capWriter) Write(p []byte) (int, error) {
 	return room, errOutputCap
 }
 
-// funcMap 是模板里可用的全部函数。
+// funcMap 是模板里可用的全部函数（不记账的静态版本，供 Compile 与 FuncNames 用；
+// 执行期的记账版本由 Render 按次生成，函数表的唯一定义在 meter.go 的 newFuncs）。
 //
 // 每一个都是纯函数：输入只有参数，输出只有返回值，不读环境、不读文件、不发请求。
 // 新增函数前请重读本文件顶部的安全红线。
-var funcMap = template.FuncMap{
-	// ---- 取值兜底 ----
-	"default":  tplDefault,  // {{default "无" .备注}}
-	"coalesce": tplCoalesce, // {{coalesce .优先 .次选 "兜底"}}
-
-	// ---- 字符串 ----
-	// 全部经 toStr 收口，而不是直接绑 strings.ToUpper 之类：绑原型的话
-	// {{upper .数量}} 会因为参数不是 string 而让整次渲染报错，而"这个字段这次是数字"
-	// 完全取决于源系统，不该由模板作者承担。
-	"upper":     func(v any) string { return strings.ToUpper(toStr(v)) },
-	"lower":     func(v any) string { return strings.ToLower(toStr(v)) },
-	"trim":      func(v any) string { return strings.TrimSpace(toStr(v)) },
-	"contains":  func(sub, v any) bool { return strings.Contains(toStr(v), toStr(sub)) },
-	"hasPrefix": func(p, v any) bool { return strings.HasPrefix(toStr(v), toStr(p)) },
-	"hasSuffix": func(s, v any) bool { return strings.HasSuffix(toStr(v), toStr(s)) },
-	"replace":   tplReplace,
-
-	"truncate": tplTruncate, // {{truncate 100 .描述}}
-	"str":      toStr,       // 显式转字符串（比较数字与字符串时有用）
-	"pad":      tplPad,      // {{pad 8 .编号}} 右侧补空格，用于对齐
-
-	// ---- 集合 ----
-	"join":  tplJoin, // {{join "、" .收件人}}
-	"first": tplFirst,
-	"last":  tplLast,
-	"count": tplCount, // len 对 nil / 非集合会报错，count 一律给 0
-	"list":  tplList,  // {{range list .body.items}}：一条也好、一批也好，循环写法只有一种
-
-	// ---- 数值 ----
-	"add": func(a, b any) float64 { return toNum(a) + toNum(b) },
-	"sub": func(a, b any) float64 { return toNum(a) - toNum(b) },
-	"num": toNum,
-	// fixed 保留小数位：数值直接用 {{.数值}} 会渲染成 1.234e+06 这种科学计数法
-	//（JSON 数字进 Go 是 float64），在通知里是不可接受的。
-	"fixed": tplFixed, // {{fixed 2 .数值}}
-
-	// ---- 时间 ----
-	// now 是本表里唯一读外部状态的函数，读的只是墙上时钟：它既无法用于探测环境，
-	// 也不携带任何机密，而"消息里带一个生成时间"是极常见的需求。
-	"now":        func() time.Time { return time.Now() },
-	"formatTime": tplFormatTime, // {{formatTime "2006-01-02 15:04:05" .时间}}
-
-	// ---- JSON ----
-	// toJSON 双用：调试时把整个对象打出来看结构，以及在自定义 HTTP 请求体里
-	// 安全地插入一段可能含引号 / 换行的文本（{{toJSON .message}} 会带上引号并转义）。
-	"toJSON":       tplToJSON,
-	"toJSONIndent": tplToJSONIndent,
-}
+var funcMap = newFuncs(nil)
 
 // tplDefault 取不到值（nil / 空串 / 空集合）时返回 d。
 func tplDefault(d, v any) any {
@@ -477,26 +451,25 @@ func tplFixed(n int, v any) string {
 	return strconv.FormatFloat(toNum(v), 'f', n, 64)
 }
 
-// tplTruncate 按 rune 边界截断到 n 字节（复用与配置状态文本同一套实现）。
-func tplTruncate(n int, v any) string {
+// truncateStr 按 rune 边界截断到 n 字节（复用与配置状态文本同一套实现）。
+func truncateStr(n int, s string) string {
 	if n <= 0 {
 		return ""
 	}
-	return strutil.Truncate(toStr(v), n, "…")
+	return strutil.Truncate(s, n, "…")
 }
 
-// tplPad 右侧补空格到 n 个显示宽度（粗略：汉字算 2）。用于在等宽字体里对齐成列的数据。
+// padStr 右侧补空格到 n 个显示宽度（粗略：汉字算 2）。用于在等宽字体里对齐成列的数据。
 //
 // n 封顶到比 MaxRenderBytes 多一个字节。输出上限（capWriter）管的是**写出去**的字节，
 // 而补空格是在写之前就整段分配好的：{{pad 1000000000 .x}} 会先要一块 1 GB 的内存，
 // 再被截成 64 KB。模板预览是边打字边渲染的，把宽度一位一位敲进去的途中就会真的发出这次渲染。
 // 超过渲染上限的那部分反正写不出去；多留的那一个字节让 capWriter 照旧判出"截断了"、
 // 打上截断标记，所以封在这里对可见结果没有任何影响。
-func tplPad(n int, v any) string {
+func padStr(n int, s string) string {
 	if n > MaxRenderBytes+1 {
 		n = MaxRenderBytes + 1
 	}
-	s := toStr(v)
 	w := 0
 	for _, r := range s {
 		if r > 0x7F {
@@ -508,72 +481,94 @@ func tplPad(n int, v any) string {
 	if w >= n {
 		return s
 	}
-	return s + strings.Repeat(" ", n-w)
+	return capStr(s + strings.Repeat(" ", n-w))
 }
 
 // tplJoin 用 sep 连接集合的各元素（元素各自走 toStr）。
 //
-// 边拼边判长度，写过 MaxRenderBytes 就停，理由同 tplPad / tplReplace：结果体积是
+// 边拼边截，结果不超过 renderCap（多出的不到 4 个字节是补齐 rune 边界）：结果体积是
 // "条数 × 分隔符长度"，条数来自外部推来的载荷，strings.Join 会先把整段在内存里拼好，
-// 而 capWriter 只截写出去的那部分。多拼出来的那一截反正写不出去，可见结果不变。
+// 而 capWriter 只截写出去的那部分。分隔符本身也可能是一个已经封顶的长变量，
+// 早先"写过上限才停"的写法让 {{$x = join $x .list}} 每执行一次就多出一整个上限的长度。
+// 多拼出来的那一截反正写不出去，可见结果不变。
 func tplJoin(sep string, v any) string {
+	out, _ := joinCapped(sep, v)
+	return out
+}
+
+// joinCapped 返回连接结果与这次处理的字节数（供记账）。
+func joinCapped(sep string, v any) (string, int) {
 	items, ok := toSlice(v)
 	if !ok {
-		return toStr(v)
+		s, c := strOf(v)
+		return s, c
 	}
 	var b strings.Builder
+	work := 0
 	for i, it := range items {
-		if i > 0 {
-			b.WriteString(sep)
+		if i > 0 && appendCapped(&b, sep, renderCap) {
+			break
 		}
-		b.WriteString(toStr(it))
-		if b.Len() > MaxRenderBytes {
+		s, c := strOf(it)
+		work += c
+		if appendCapped(&b, s, renderCap) {
 			break
 		}
 	}
-	return b.String()
+	return b.String(), work + b.Len()
 }
 
-// tplReplace 把 v 里的 old 全部换成 new，语义与 strings.ReplaceAll 相同（old 为空时在每个字符前后插入 new），
-// 但结果一写过 MaxRenderBytes 就停。
+// replaceCapped 是模板函数 replace 的实现：把 s 里的 old 全部换成 new，语义与 strings.ReplaceAll
+// 相同（old 为空时在每个字符前后插入 new），但结果有上限。
 //
 // 不直接调 strings.ReplaceAll：结果体积是"命中次数 × new 的长度"，而命中次数由外部推来的载荷决定。
 // 模板里一句 {{replace "\n" "<br/>…一段 HTML…" .body.text}}，对方推 1 MB 的换行符过来，
 // ReplaceAll 就要先分配几百 MB 再交给 capWriter 截成 64 KB——入站接收器上一条请求就能把小设备撑爆。
 // 停在上限之后的那部分本来就写不出去，可见结果与之前完全相同（TestReplaceMatchesStdlib 对照）。
-func tplReplace(old, new, v any) string {
-	return replaceCapped(toStr(v), toStr(old), toStr(new), MaxRenderBytes)
-}
-
+//
+// 结果不超过 limit+1 字节（多出的不到 4 个字节是补齐 rune 边界）：
+// 多出的那一个字节让 capWriter 照旧判出"截断了"。
+//
+// 早先的版本"写过上限才停"，但每一轮写入的是 s 的一整段与一整个 new，停下时最多超出
+// 两个上限；{{$x = replace "a" $x $x}} 连写 22 行，变量就涨到 4 MiB（上限的 64 倍），
+// 每多一行再翻一倍。现在每一次写入都先截到剩余空间，任何调用的结果都是常数级。
 func replaceCapped(s, old, new string, limit int) string {
-	// 体积不会超限时直接走标准库：绝大多数调用落在这一支，结果逐字节相同。
 	n := strings.Count(s, old) // old 为空时等于字符数 + 1，正是 ReplaceAll 插入的次数
 	if n == 0 {
 		return s
 	}
-	if len(new) <= len(old) || len(s)+n*(len(new)-len(old)) <= limit {
+	// 体积不会超限时直接走标准库：绝大多数调用落在这一支，结果逐字节相同。
+	// 用除法判断而不是算出 len(s)+n*grow：后者在 32 位平台上会溢出成负数而误入这一支。
+	if grow := len(new) - len(old); grow <= 0 || (len(s) <= limit && n <= (limit-len(s))/grow) {
 		return strings.ReplaceAll(s, old, new)
 	}
+	max := limit + 1
 	var b strings.Builder
+	b.Grow(max + utf8.UTFMax)
 	if old == "" {
-		b.WriteString(new)
-		for _, r := range s {
-			if b.Len() > limit {
+		// 与 ReplaceAll 一致：开头插一次，之后每个 rune 后面插一次；非法 UTF-8 按单字节算一个，
+		// 原样照抄（不能用 range 取 rune 再 WriteRune，那会把坏字节改写成 U+FFFD）。
+		if appendCapped(&b, new, max) {
+			return b.String()
+		}
+		for i := 0; i < len(s); {
+			_, size := utf8.DecodeRuneInString(s[i:])
+			if appendCapped(&b, s[i:i+size], max) || appendCapped(&b, new, max) {
 				break
 			}
-			b.WriteRune(r)
-			b.WriteString(new)
+			i += size
 		}
 		return b.String()
 	}
-	for b.Len() <= limit {
+	for {
 		i := strings.Index(s, old)
 		if i < 0 {
-			b.WriteString(s)
+			appendCapped(&b, s, max)
 			break
 		}
-		b.WriteString(s[:i])
-		b.WriteString(new)
+		if appendCapped(&b, s[:i], max) || appendCapped(&b, new, max) {
+			break
+		}
 		s = s[i+len(old):]
 	}
 	return b.String()
@@ -626,7 +621,7 @@ func tplCount(v any) int {
 		return len(m)
 	}
 	if s, ok := v.(string); ok {
-		return len([]rune(s))
+		return utf8.RuneCountInString(s) // 不用 len([]rune(s))：那会为一段 4 MB 的字段先分配 16 MB
 	}
 	return 0
 }
@@ -670,14 +665,6 @@ func tplFormatTime(layout string, v any) string {
 		}
 	}
 	return s
-}
-
-func tplToJSON(v any) string {
-	b, err := json.Marshal(v)
-	if err != nil {
-		return ""
-	}
-	return string(b)
 }
 
 // tplToJSONIndent 带缩进的 JSON，排版与 json.MarshalIndent(v, "", "  ") 逐字节一致。

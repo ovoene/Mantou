@@ -3,6 +3,8 @@ package errpage
 import (
 	"bufio"
 	"bytes"
+	"crypto/sha256"
+	"encoding/base64"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -21,7 +23,8 @@ func TestRenderEscapesUntrustedText(t *testing.T) {
 		Where:  `<script>alert(1)</script>`,
 		Detail: `a" onmouseover="alert(1)`,
 	}))
-	for _, bad := range []string{"<script>", `onmouseover="`} {
+	// 页面自己带一段内联脚本（小猫的动效），所以这里查的是注入的那一整段，而不是任何 <script>。
+	for _, bad := range []string{"<script>alert(1)", `onmouseover="`} {
 		if strings.Contains(html, bad) {
 			t.Fatalf("外来内容必须转义，页面里出现了 %q", bad)
 		}
@@ -202,5 +205,119 @@ func TestWriteRawFillsReasonForUnknownStatus(t *testing.T) {
 	line, _, _ := strings.Cut(buf.String(), "\r\n")
 	if line != "HTTP/1.1 599 Error" {
 		t.Fatalf("状态行 = %q", line)
+	}
+}
+
+// 吉祥物跟随外观设置；配置文件可以被手改，不认得的值（包括想往页面里塞东西的值）
+// 一律回落到小猫，绝不原样拼进 class 或别的地方。
+func TestRenderMascotFollowsSetting(t *testing.T) {
+	t.Cleanup(func() { SetMascotSource(nil) })
+
+	for kind := range mascots {
+		SetMascotSource(func() string { return kind })
+		html := string(Render(Page{Status: 404, Title: "页面不存在"}))
+		if !strings.Contains(html, `class="catw k-`+kind+`"`) {
+			t.Errorf("选了 %s，页面上应画 %s", kind, kind)
+		}
+		if !strings.Contains(html, mascots[kind]) {
+			t.Errorf("%s 的那句话没出现在页面上", kind)
+		}
+	}
+
+	for _, bad := range []string{"", "tiger", `cat" onclick="alert(1)`, "<script>alert(1)</script>", "CAT"} {
+		SetMascotSource(func() string { return bad })
+		html := string(Render(Page{Status: 404, Title: "页面不存在"}))
+		if !strings.Contains(html, `class="catw k-cat"`) {
+			t.Errorf("不认得的值 %q 应回落到小猫", bad)
+		}
+		if strings.Contains(html, "alert(1)") {
+			t.Errorf("不认得的值 %q 不该出现在页面上", bad)
+		}
+	}
+
+	SetMascotSource(nil)
+	if html := string(Render(Page{Status: 500})); !strings.Contains(html, `class="catw k-cat"`) {
+		t.Error("没挂取值函数时应画小猫")
+	}
+}
+
+// 同一时刻改设置与渲染页面不该有数据竞争（配合 -race 跑）。
+func TestMascotSourceConcurrent(t *testing.T) {
+	t.Cleanup(func() { SetMascotSource(nil) })
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for i := 0; i < 200; i++ {
+			k := "dog"
+			if i%2 == 0 {
+				k = "panda"
+			}
+			SetMascotSource(func() string { return k })
+		}
+	}()
+	for i := 0; i < 200; i++ {
+		_ = Render(Page{Status: 404})
+	}
+	<-done
+}
+
+// 错误页自带一条按哈希放行脚本的 CSP。哈希与页面里那段脚本差一个字节，
+// 浏览器就拒绝执行（页面仍可读，只是动效没了）——这里把两边对上。
+func TestPageCSPMatchesInlineScript(t *testing.T) {
+	html := string(Render(Page{Status: 404, Title: "页面不存在"}))
+	i := strings.Index(html, "<script>")
+	j := strings.Index(html, "</script>")
+	if i < 0 || j < i {
+		t.Fatal("页面里没有那段脚本")
+	}
+	if strings.Count(html, "<script") != 1 {
+		t.Fatal("页面里只应有一段脚本")
+	}
+	sum := sha256.Sum256([]byte(html[i+len("<script>") : j]))
+	want := "'sha256-" + base64.StdEncoding.EncodeToString(sum[:]) + "'"
+	if !strings.Contains(pageCSP, want) {
+		t.Fatalf("CSP 里没有内联脚本的哈希 %s：%q", want, pageCSP)
+	}
+	for _, must := range []string{"default-src 'none'", "base-uri 'none'", "form-action 'none'"} {
+		if !strings.Contains(pageCSP, must) {
+			t.Errorf("CSP 缺 %q", must)
+		}
+	}
+	if strings.Contains(pageCSP, "'unsafe-eval'") || strings.Contains(pageCSP, "script-src 'unsafe-inline'") {
+		t.Error("脚本不许用 unsafe-inline / unsafe-eval 放行")
+	}
+}
+
+// 追加而不是覆盖：调用方已设的 CSP（frame-ancestors）必须原样保留，浏览器两条都执行。
+func TestWriteAppendsCSPKeepsCallers(t *testing.T) {
+	w := httptest.NewRecorder()
+	w.Header().Set("Content-Security-Policy", "frame-ancestors 'none'")
+	r := httptest.NewRequest(http.MethodGet, "/x", nil)
+	r.Header.Set("Accept", "text/html")
+	Write(w, r, Page{Status: 404, Title: "页面不存在"})
+	got := w.Header().Values("Content-Security-Policy")
+	if len(got) != 2 || got[0] != "frame-ancestors 'none'" || got[1] != pageCSP {
+		t.Fatalf("CSP = %q", got)
+	}
+
+	// 纯文本那一路不带（没有可执行的内容，也不改变第三方已依赖的响应头）。
+	w = httptest.NewRecorder()
+	Write(w, httptest.NewRequest(http.MethodPost, "/x", nil), Page{Status: 404})
+	if v := w.Header().Values("Content-Security-Policy"); len(v) != 0 {
+		t.Fatalf("纯文本不该带 CSP：%q", v)
+	}
+
+	// 裸 TCP 那一路同样带上。
+	var buf bytes.Buffer
+	if err := WriteRaw(&buf, r, Page{Status: 502}); err != nil {
+		t.Fatal(err)
+	}
+	resp, err := http.ReadResponse(bufio.NewReader(&buf), r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.Header.Get("Content-Security-Policy") != pageCSP {
+		t.Fatalf("WriteRaw 的 CSP = %q", resp.Header.Get("Content-Security-Policy"))
 	}
 }

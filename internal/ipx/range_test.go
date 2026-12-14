@@ -147,3 +147,28 @@ func TestParseRangeIPv6(t *testing.T) {
 		}
 	}
 }
+
+// 审计 R-02：限流与封禁按分桶记账，IPv6 取 /64；解除封禁接受分桶的文字形式。
+func TestBucketIPv6By64(t *testing.T) {
+	a := net.ParseIP("2001:db8:1:2::1")
+	b := net.ParseIP("2001:db8:1:2:ffff::9")
+	c := net.ParseIP("2001:db8:1:3::1")
+	if BanKey(a) != BanKey(b) {
+		t.Fatal("同一 /64 内的地址应当落在同一个桶")
+	}
+	if BanKey(a) == BanKey(c) {
+		t.Fatal("不同 /64 不应合并")
+	}
+	if got := BucketString(a); got != "2001:db8:1:2::/64" {
+		t.Fatalf("BucketString = %q", got)
+	}
+	if got := BucketString(net.ParseIP("::ffff:1.2.3.4")); got != "1.2.3.4" {
+		t.Fatalf("IPv4 映射写法应按 IPv4 整址：%q", got)
+	}
+	if ip := ParseBanTarget("2001:db8:1:2::/64"); ip == nil || BanKey(ip) != BanKey(a) {
+		t.Fatal("解除封禁应接受 /64 的文字形式")
+	}
+	if ParseBanTarget("1.2.3.0/64") != nil || ParseBanTarget("bogus") != nil {
+		t.Fatal("非法输入应返回 nil")
+	}
+}

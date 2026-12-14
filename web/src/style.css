@@ -175,6 +175,13 @@ body {
   display: block;
   overflow: visible;
 }
+.mt-deco .d {
+  transition: opacity 0.35s ease;
+}
+/* 被卡片 / 侧栏压住的装饰淡出（AppBackdrop 的 avoid）。 */
+.mt-deco .d.covered {
+  opacity: 0;
+}
 .mt-deco .d > svg {
   display: block;
   width: 100%;
@@ -184,20 +191,6 @@ body {
 }
 .mt-deco .a-bob {
   transform: rotate(var(--rot, 0deg));
-}
-/* 小馒头：面皮是固定的暖白，眼睛、腮红与描边跟主题走。 */
-.mt-deco .bun-skin {
-  fill: #fffaf2;
-}
-.mt-deco .bun-cheek {
-  fill: var(--mt-deco-pink);
-  opacity: 0.75;
-}
-.mt-deco .bun-ink {
-  fill: #3a3350;
-}
-.mt-deco .bun-ink-line {
-  stroke: #3a3350;
 }
 
 /* ---- 动态（仅登录页 / 初始化页，见 AppBackdrop 的 live）----
@@ -283,6 +276,24 @@ body {
 }
 :root[data-theme='dark'] .mt-deco.is-dim {
   opacity: 0.3;
+}
+
+/* 浏览器自动填充（记住的账号密码）：Chrome 会给 <input> 本身刷一层浅蓝底，
+ * 而 Element Plus 的输入框外壳（el-input__wrapper）比 <input> 宽一圈，于是框里出现
+ * 一块左右留白、和眼睛图标那格颜色对不上的色块。用一圈很大的内阴影把那层底色盖回
+ * 输入框自己的背景色，文字颜色也拉回主题色。
+ * :-webkit-autofill 与标准的 :autofill 分两条写：选择器列表里只要有一个浏览器不认识，
+ * 整条规则都会被丢掉。 */
+.el-input__inner:-webkit-autofill,
+.el-input__inner:-webkit-autofill:hover,
+.el-input__inner:-webkit-autofill:focus {
+  -webkit-text-fill-color: var(--el-input-text-color, var(--el-text-color-regular));
+  caret-color: var(--el-input-text-color, var(--el-text-color-regular));
+  box-shadow: 0 0 0 1000px var(--el-input-bg-color, var(--el-fill-color-blank)) inset;
+  transition: background-color 99999s ease-out 0s;
+}
+.el-input__inner:autofill {
+  box-shadow: 0 0 0 1000px var(--el-input-bg-color, var(--el-fill-color-blank)) inset;
 }
 
 /* 贴合式卡片：实底 + 细边框，不再悬浮/毛玻璃，整页与主题色统一。 */

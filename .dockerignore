@@ -56,6 +56,8 @@ bin
 dist
 mantou
 **/*.exe
+**/*.exe~
+**/*.syso
 **/*.test
 **/*.out
 mantou-*.tar.gz
@@ -86,6 +88,7 @@ commit-message.txt
 .audit-backup
 .claude
 .workbuddy-ai
+tools
 
 # ---- 编辑器 / 系统 ----
 .idea

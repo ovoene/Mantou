@@ -264,6 +264,28 @@ func (s *Server) handleImportConfig(c *gin.Context) {
 		return
 	}
 	target := mergeImportedConfig(base, cfg, scope)
+	// 外观同样没经过保存接口的校验，这里补跑同一个 sanitizeAppearance：
+	// 吉祥物落回认得的形象（旧版备份里是空串），背景图引用只收站内上传或 https 外链（审计 S-07），
+	// 越界数值夹回范围。只在导入「面板与设置」时跑——没选中就是本机现值，不该动它。
+	// 放在资源校验之前：背景图引用若被清掉，后面的 uploads 校验按清理后的配置来。
+	if scope[modPanel] {
+		sanitizeAppearance(&target.Settings.Appearance)
+	}
+	// 勾了证书、备份里却根本没有证书文件这一段（certs == nil：旧版只含配置的备份，或手工构造的）。
+	// 原先这里不拦：证书列表照样被换成备份里那份，磁盘上的证书目录却原封不动，
+	// 于是"文件 / ACME"方式的证书在列表里、文件却不存在；面板 HTTPS 引用其中一张时，
+	// checkImportCertRefs 只核对 ID 存在、放行，下一次重启面板就加载不了证书（审计 S-01）。
+	// 路径方式的证书内容本来就在磁盘原处，不依赖备份里的文件，照常放行。
+	if scope[modCert] && certs == nil {
+		for i := range target.Certs {
+			if target.Certs[i].Method != "path" {
+				respondError(c, http.StatusBadRequest, fmt.Sprintf(
+					"这份备份不含证书文件（可能是旧版本导出的），无法恢复证书「%s」。请取消勾选「%s」后再导入",
+					target.Certs[i].Name, importModuleNames[modCert]))
+				return
+			}
+		}
+	}
 	// 未选中的模块不动它的磁盘资源：证书目录与 uploads 目录都是整体替换的，
 	// 传 nil 即跳过（见 restoreBackupResources）。
 	if !scope[modCert] {
@@ -290,9 +312,7 @@ func (s *Server) handleImportConfig(c *gin.Context) {
 	}
 	tx, err := s.restoreBackupResources(target, certs, uploads)
 	if err != nil {
-		if s.deps.Cert != nil {
-			_ = s.deps.Cert.Reload(before)
-		}
+		s.reloadCertModule(before)
 		respondError(c, http.StatusInternalServerError, "恢复资源失败: "+err.Error())
 		return
 	}
@@ -300,11 +320,15 @@ func (s *Server) handleImportConfig(c *gin.Context) {
 	defer func() {
 		if rollback {
 			_ = tx.rollback()
-			if s.deps.Cert != nil {
-				_ = s.deps.Cert.Reload(before)
-			}
+			s.reloadCertModule(before)
 		}
 	}()
+	// 证书文件此时已装进证书模块，才查得了"引用的证书能不能用"（审计 L-02）；
+	// 不合格就整份拒收，上面那条 defer 把证书目录与模块状态一并退回导入之前。
+	if err := s.checkImportCertUsable(target, scope); err != nil {
+		respondError(c, http.StatusBadRequest, "导入后 HTTPS 将无法使用: "+err.Error())
+		return
+	}
 
 	// 面板端口：备份可能来自另一台机器，那台上空着的端口在这台上未必空着。
 	// 端口绑不上会让重启后的面板起不来，而面板起不来就是整个进程退出（见 panelport.go）。
@@ -354,7 +378,26 @@ func (s *Server) handleImportConfig(c *gin.Context) {
 		s.deps.Log.Warn("导入的网络唤醒设备参数非法，已自动禁用",
 			"id", bad.ID, "name", bad.Name, "reason", bad.Reason)
 	}
-	if err := s.deps.Config.Replace(target); err != nil {
+	// 落盘时在配置写锁内拿**此刻**的配置重新合并一次（审计 L-02）。
+	//
+	// target 的基准是上面锁外读的那份；从那之后经历了证书目录切换、端口试绑等慢速 I/O，
+	// 这段时间里别处落盘的改动（另一个标签页保存了未勾选的模块、ACME 续期回写证书）
+	// 若直接 Replace(target) 会被整个盖掉。target 里被勾选的那几段已经过上面全部的
+	// 校验与修正，按同一份 scope 再合并到最新配置上，未勾选的模块就一定是现值。
+	// 证书引用随之在锁内再核一次：并发改动可能刚好动了它依赖的那一侧。
+	var refErr error
+	if err := s.deps.Config.ReplaceFunc(func(cur *config.Config) (*config.Config, error) {
+		merged := mergeImportedConfig(cur, target, scope)
+		if err := checkImportCertRefs(merged, scope); err != nil {
+			refErr = err
+			return nil, err
+		}
+		return merged, nil
+	}); err != nil {
+		if refErr != nil {
+			respondError(c, http.StatusConflict, "导入期间配置被并发修改，导入范围会留下无效的证书引用: "+refErr.Error())
+			return
+		}
 		respondError(c, http.StatusInternalServerError, "导入失败: "+err.Error())
 		return
 	}
@@ -698,6 +741,20 @@ func (tx *restoreTransaction) commit() error {
 		return nil
 	}
 	return errors.Join(removeBackupDirectory(tx.uploadOld), removeBackupDirectory(tx.certOld))
+}
+
+// reloadCertModule 把证书模块重载到 cfg（导入失败后退回导入前的那份）。
+// 有模块管理器时经它的重载锁走，免得与另一个请求触发的全量重载在证书模块上并发，
+// 也免得在进程关闭途中把已经停掉的模块又拉起来；测试里直接组装的服务器没有管理器。
+func (s *Server) reloadCertModule(cfg *config.Config) {
+	if s.deps.Cert == nil {
+		return
+	}
+	if s.deps.Modules != nil {
+		_ = s.deps.Modules.ReloadModule(s.deps.Cert, cfg)
+		return
+	}
+	_ = s.deps.Cert.Reload(cfg)
 }
 
 func (s *Server) restoreBackupResources(cfg *config.Config, certs []CertBackup, uploads []FileBackup) (*restoreTransaction, error) {

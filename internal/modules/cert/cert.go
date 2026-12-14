@@ -3,6 +3,7 @@ package cert
 import (
 	"context"
 	"crypto/tls"
+	"crypto/x509"
 	"fmt"
 	"path/filepath"
 	"slices"
@@ -421,6 +422,44 @@ func (m *Module) ValidateHostname(id, hostname string) error {
 	}
 	if err := sc.leaf.VerifyHostname(hostname); err != nil {
 		return fmt.Errorf("访问域名 %s 未被所选证书覆盖", hostname)
+	}
+	return nil
+}
+
+// CheckUsable 判断配置里的证书 c 此刻能否装载、并覆盖 hostname（为空则不查域名）。
+//
+// 给"证书用不了就起不来"的引用方在落盘之前做检查（导入备份时的面板 HTTPS 即是）：
+// 面板启动时找不到证书、或证书不覆盖访问域名，面板就监听不起来，进程随之退出。
+// 文件 / ACME 证书看已装载的索引；路径证书按 c 里的路径现读一遍（不改索引）——
+// 备份里新出现的路径证书要到下一次 Reload 才会进索引，看索引会把它误判成"加载不了"。
+//
+// 不看启用位与有效期：启用位只有调用方手里那份（尚未落盘的）配置说了算；
+// 过期证书照样能完成握手、不妨碍服务起来，而续期可以事后补上。
+func (m *Module) CheckUsable(c config.Certificate, hostname string) error {
+	var leaf *x509.Certificate
+	if c.Method == "path" {
+		certPEM, keyPEM, err := readCertPairFiles(c.CertPath, c.KeyPath)
+		if err != nil {
+			return err
+		}
+		sc, err := parseStoredCert(c.ID, certPEM, keyPEM)
+		if err != nil {
+			return err
+		}
+		leaf = sc.leaf
+	} else {
+		m.store.mu.RLock()
+		sc, ok := m.store.byID[c.ID]
+		m.store.mu.RUnlock()
+		if !ok {
+			return fmt.Errorf("证书文件无法加载")
+		}
+		leaf = sc.leaf
+	}
+	if hostname != "" {
+		if err := leaf.VerifyHostname(hostname); err != nil {
+			return fmt.Errorf("访问域名 %s 未被证书覆盖", hostname)
+		}
 	}
 	return nil
 }

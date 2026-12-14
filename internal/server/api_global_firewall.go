@@ -2,7 +2,6 @@ package server
 
 import (
 	"fmt"
-	"net"
 	"net/http"
 	"strings"
 	"time"
@@ -12,6 +11,7 @@ import (
 
 	"mantou/internal/config"
 	"mantou/internal/inboundfw"
+	"mantou/internal/ipx"
 )
 
 // 服务防护（连接层）的接口层：配置读写 + 自动封禁名单的查看与解除。
@@ -187,7 +187,7 @@ func (s *Server) handleClearGlobalFirewallBans(c *gin.Context) {
 	}
 	_ = c.ShouldBindJSON(&req)
 	if req.IP != "" {
-		if net.ParseIP(req.IP) == nil {
+		if ipx.ParseBanTarget(req.IP) == nil {
 			respondError(c, http.StatusBadRequest, "IP 地址无效")
 			return
 		}
@@ -229,7 +229,9 @@ func (s *Server) handleDenyGlobalFirewallBans(c *gin.Context) {
 	switch {
 	case strings.TrimSpace(req.IP) != "":
 		ip := strings.TrimSpace(req.IP)
-		if net.ParseIP(ip) == nil {
+		// 封禁表里的 IPv6 来源是按 /64 记的（审计 R-02），列表上显示的就是 "前缀::/64"，
+		// 用户点"加入拒绝名单"时传回来的正是这个写法；拒绝名单本来就收 CIDR，原样写入即可。
+		if ipx.ParseBanTarget(ip) == nil {
 			respondError(c, http.StatusBadRequest, "IP 地址无效")
 			return
 		}

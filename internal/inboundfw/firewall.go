@@ -254,7 +254,7 @@ func (f *Firewall) isBanned(ip net.IP) bool {
 	defer f.mu.Unlock()
 	now := time.Now()
 	f.sweepLocked(now, window)
-	e := f.bans[ipx.Key(ip)]
+	e := f.bans[ipx.BanKey(ip)]
 	return e != nil && now.Before(e.until)
 }
 
@@ -291,7 +291,7 @@ func (f *Firewall) Note(ip net.IP, _ string) bool {
 	if !f.note(l, ip, time.Now()) {
 		return false
 	}
-	f.logBan(ip.String(), l.gf.BanMinutes)
+	f.logBan(ipx.BucketString(ip), l.gf.BanMinutes)
 	return true
 }
 
@@ -306,18 +306,20 @@ func (f *Firewall) note(l *gfLists, ip net.IP, now time.Time) bool {
 	defer f.mu.Unlock()
 	f.sweepLocked(now, window)
 
-	k := ipx.Key(ip)
+	// 按分桶记账（IPv6 取 /64，审计 R-02），展示的也是实际被封的那一段。
+	k := ipx.BanKey(ip)
 	e := f.bans[k]
 	if e == nil {
 		if len(f.bans) >= maxEntries {
-			// 表满：先清一批已失效的，清不动就放弃这一次计数（同面板 firewall 的取舍：
-			// 让新来的少数一次，比让已确认的攻击者提前放出来要安全）。
+			// 表满：先清一批已失效的；仍满就挤掉一条未在封禁中、计数最早的；
+			// 整张表都是生效中的封禁时才放弃这一次计数（让新来的少数一次，
+			// 比让已确认的攻击者提前放出来要安全）。
 			f.evictLocked(now, window)
-			if len(f.bans) >= maxEntries {
+			if len(f.bans) >= maxEntries && !f.evictCountingLocked(now) {
 				return false
 			}
 		}
-		e = &entry{ip: ip.String(), firstHit: now, burstAt: now}
+		e = &entry{ip: ipx.BucketString(ip), firstHit: now, burstAt: now}
 		f.bans[k] = e
 		f.size.Store(int32(len(f.bans)))
 		if n := len(f.bans); n > f.peak {
@@ -394,6 +396,30 @@ func (f *Firewall) sweepLocked(now time.Time, window time.Duration) {
 // 与 sweepLocked 的区别只有一个：它不受最小间隔约束（表满是必须当场处理的事）。
 func (f *Firewall) evictLocked(now time.Time, window time.Duration) {
 	f.dropExpiredLocked(now, window)
+}
+
+// evictCountingLocked 淘汰一条未在封禁中、计数开始得最早的条目，返回是否淘汰了；调用方须持有 f.mu。
+// 生效中的封禁一条都不动（理由见面板 firewall 的同名方法，审计 R-02）。
+func (f *Firewall) evictCountingLocked(now time.Time) bool {
+	var (
+		victim [16]byte
+		oldest time.Time
+		found  bool
+	)
+	for k, e := range f.bans {
+		if now.Before(e.until) {
+			continue
+		}
+		if !found || e.firstHit.Before(oldest) {
+			victim, oldest, found = k, e.firstHit, true
+		}
+	}
+	if !found {
+		return false
+	}
+	delete(f.bans, victim)
+	f.size.Store(int32(len(f.bans)))
+	return true
 }
 
 // dropExpiredLocked 删掉封禁已过期且计数窗口也过去的条目，并把 map 桶内存还回去。
@@ -509,13 +535,13 @@ func (f *Firewall) ClearBans() int {
 
 // Unban 解除单个 IP 的封禁与计数，返回它此前是否确实被封着。
 func (f *Firewall) Unban(raw string) bool {
-	ip := net.ParseIP(raw)
+	ip := ipx.ParseBanTarget(raw)
 	if ip == nil {
 		return false
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	k := ipx.Key(ip)
+	k := ipx.BanKey(ip)
 	e := f.bans[k]
 	if e == nil {
 		return false

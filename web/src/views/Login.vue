@@ -4,14 +4,17 @@ import { useRouter, useRoute } from 'vue-router'
 import { useI18n } from 'vue-i18n'
 import { ElMessage } from 'element-plus'
 import { useAuthStore } from '@/stores/auth'
+import { useAppearanceStore } from '@/stores/appearance'
 import AppBackdrop from '@/components/AppBackdrop.vue'
 import LangSwitch from '@/components/LangSwitch.vue'
-import BunMascot from '@/components/BunMascot.vue'
+import MascotPerch from '@/components/MascotPerch.vue'
+import { User, Lock } from '@element-plus/icons-vue'
 
 const { t } = useI18n()
 const router = useRouter()
 const route = useRoute()
 const auth = useAuthStore()
+const appStore = useAppearanceStore()
 
 const form = reactive({ username: '', password: '' })
 const loading = ref(false)
@@ -72,7 +75,8 @@ async function submit() {
   <div class="auth-wrap">
     <div class="auth-top"><LangSwitch /></div>
     <div class="mt-glass auth-card" :class="{ shake }">
-      <BunMascot class="mascot" :mood="mood" :look-x="lookX" />
+      <!-- 点它会蹦一下、说句话（见 MascotPerch）；输入时的表情照旧由 mood 驱动。 -->
+      <MascotPerch class="mascot" :kind="appStore.mascot" :mood="mood" :look-x="lookX" />
       <div class="brand">
         <div class="logo">M</div>
         <div>
@@ -86,7 +90,10 @@ async function submit() {
           <el-input
             v-model="form.username"
             :placeholder="t('login.placeholderUser')"
+            :prefix-icon="User"
             size="large"
+            class="auth-input"
+            autocomplete="username"
             @focus="focus = 'user'"
             @blur="blurField('user')"
           />
@@ -97,7 +104,10 @@ async function submit() {
             type="password"
             show-password
             :placeholder="t('login.placeholderPass')"
+            :prefix-icon="Lock"
             size="large"
+            class="auth-input"
+            autocomplete="current-password"
             @focus="focus = 'pass'"
             @blur="blurField('pass')"
             @keyup.enter="submit"
@@ -118,7 +128,9 @@ async function submit() {
   flex-direction: column;
   align-items: center;
   justify-content: center;
-  padding: 24px;
+  /* 顶部多留一点：卡片在矮屏上贴顶时，小馒头头顶那句话（MascotPerch 的气泡，
+   * 约高出卡片上沿 96px）不会被页面顶边裁掉。卡片自己的 margin-top 56 + 这里 48 ≥ 96。 */
+  padding: 48px 24px 24px;
 }
 .auth-top {
   position: fixed;
@@ -142,6 +154,8 @@ async function submit() {
   position: absolute;
   left: 50%;
   top: -64px;
+  width: 140px;
+  height: 76px;
   margin-left: -70px;
   animation: mascot-pop 0.7s cubic-bezier(0.34, 1.56, 0.64, 1) 0.25s both;
 }
@@ -216,5 +230,41 @@ async function submit() {
 .submit {
   width: 100%;
   margin-top: 6px;
+  height: 44px;
+  border-radius: 12px;
+  font-weight: 600;
+  letter-spacing: 1px;
+  box-shadow: 0 6px 16px color-mix(in srgb, var(--mt-primary) 32%, transparent);
+  transition: transform 0.15s, box-shadow 0.15s;
+}
+.submit:hover {
+  transform: translateY(-1px);
+  box-shadow: 0 8px 20px color-mix(in srgb, var(--mt-primary) 40%, transparent);
+}
+/* 输入框：圆角更大、底色带一点主题色、聚焦时一圈主题色光晕。
+ * --el-input-bg-color 同时被 style.css 的自动填充修正读取，所以记住密码时的底色也跟着一致。 */
+.auth-input {
+  --el-input-bg-color: color-mix(in srgb, var(--mt-primary) 4%, var(--el-fill-color-blank));
+  --el-input-border-radius: 12px;
+}
+.auth-input :deep(.el-input__wrapper) {
+  padding: 1px 14px;
+  border-radius: 12px;
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--mt-primary) 14%, var(--el-border-color)) inset;
+  transition: box-shadow 0.2s, background-color 0.2s;
+}
+.auth-input :deep(.el-input__wrapper:hover) {
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--mt-primary) 45%, transparent) inset;
+}
+/* 聚焦环只用整像素：1.5px 的内描边在 1x 屏上会被拆成「1 像素实线 + 1 像素半透明」，
+ * 再叠上外圈光晕，看起来像框里又套了一个框。 */
+.auth-input :deep(.el-input__wrapper.is-focus) {
+  box-shadow:
+    0 0 0 1px var(--mt-primary) inset,
+    0 0 0 3px color-mix(in srgb, var(--mt-primary) 14%, transparent);
+}
+.auth-input :deep(.el-input__prefix) {
+  color: color-mix(in srgb, var(--mt-primary) 70%, var(--mt-text-soft));
+  font-size: 16px;
 }
 </style>

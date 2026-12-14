@@ -1,6 +1,7 @@
 package module
 
 import (
+	"errors"
 	"sync"
 	"time"
 
@@ -75,6 +76,9 @@ type Manager struct {
 	closed bool
 }
 
+// ErrClosed 模块已全部关闭，拒绝再重载。
+var ErrClosed = errors.New("模块已全部关闭")
+
 // NewManager 创建模块管理器。
 func NewManager(log *logx.Logger) *Manager {
 	return &Manager{log: log, lastGood: make(map[string]*config.Config)}
@@ -127,17 +131,48 @@ func (m *Manager) ReloadAll(cfg *config.Config) {
 	m.reloadLocked(cfg)
 }
 
-// reloadLocked 是 ReloadAll 的本体；调用方须持有 reloadMu。
-func (m *Manager) reloadLocked(cfg *config.Config) {
+// isClosed 报告 CloseAll 是否已经开始。
+func (m *Manager) isClosed() bool {
 	m.mu.RLock()
-	closed := m.closed
-	m.mu.RUnlock()
-	if closed {
+	defer m.mu.RUnlock()
+	return m.closed
+}
+
+// ReloadModule 在重载锁内单独重载一个模块，成功则记为它的回滚基线。
+//
+// 给"只需要动一个模块"的路径用（例如导入备份失败后，把证书模块退回导入前的配置）。
+// 不能绕过管理器直接调 mod.Reload：那会与另一个请求触发的 ReloadLatest 并发进入
+// 同一个模块，也会在 CloseAll 之后把已经停掉的模块重新拉起来。
+func (m *Manager) ReloadModule(mod Module, cfg *config.Config) error {
+	m.reloadMu.Lock()
+	defer m.reloadMu.Unlock()
+	if m.isClosed() {
+		return ErrClosed
+	}
+	if err := mod.Reload(cfg); err != nil {
+		return err
+	}
+	m.lastGood[mod.Name()] = cfg
+	return nil
+}
+
+// reloadLocked 是 ReloadAll 的本体；调用方须持有 reloadMu。
+//
+// 每重载一个模块之前都看一眼 closed，而不是只在开头看一次：CloseAll 可能在这次重载
+// 进行到一半时到来（进程收到退出信号、自更新换进程），那之后的模块都不该再被拉起来——
+// 否则 CloseAll 关掉它们之后，这里又把监听重新打开，进程退出或 exec 时端口仍被占着。
+// CloseAll 会等这里退出之后才开始关（见 CloseAll），所以最多只多重载完手上这一个模块。
+func (m *Manager) reloadLocked(cfg *config.Config) {
+	if m.isClosed() {
 		m.log.Warn("模块已全部关闭，忽略本次配置重载")
 		return
 	}
 
 	for _, mod := range m.snapshot() {
+		if m.isClosed() {
+			m.log.Warn("重载途中模块开始关闭，余下的模块不再重载")
+			return
+		}
 		name := mod.Name()
 		started := time.Now()
 		err := mod.Reload(cfg)
@@ -169,6 +204,11 @@ func (m *Manager) reloadLocked(cfg *config.Config) {
 // 幂等是硬需求而非防御性编程：自更新路径（cmd/mantou 的 execCh 分支）会先显式
 // CloseAll 释放监听再 exec 新二进制，一旦 exec 失败函数返回，defer 里的 CloseAll
 // 会再执行一次——而 webservice.Close 里有 close(m.probeStop)，重复关闭 channel 直接 panic。
+//
+// 先置 closed、再取 reloadMu、最后才逐个 Close：
+//   - 置 closed 让正在进行的重载处理完手上那个模块就停下（见 reloadLocked），不必等它跑完全部模块；
+//   - 取 reloadMu 是等它真正退出。不等的话，Close 与 Reload 会在同一个模块上并发执行，
+//     或者先被关掉的模块紧接着又被重载拉起来（审计 L-01）。
 func (m *Manager) CloseAll() {
 	m.mu.Lock()
 	if m.closed {
@@ -178,6 +218,9 @@ func (m *Manager) CloseAll() {
 	m.closed = true
 	mods := append([]Module(nil), m.modules...)
 	m.mu.Unlock()
+
+	m.reloadMu.Lock()
+	defer m.reloadMu.Unlock()
 
 	for _, mod := range mods {
 		if err := mod.Close(); err != nil {

@@ -174,7 +174,13 @@ func (s *Server) handleVerifyIdentity(c *gin.Context) {
 // 浏览器会拿着一个刚被删掉的令牌继续请求，下一次操作才在别处报"会话已失效"。
 // 宁可当场登出，也不留一个看起来还登着、实际已经空了的状态。
 func (s *Server) rotateCurrentSession(c *gin.Context) {
+	// 「登录设备」列表上这台浏览器的来源信息沿用旧会话的：换发只是换了一张票，
+	// 人还是同一个人、设备还是同一台。
+	meta := sessionMeta{IP: c.ClientIP(), UserAgent: c.Request.UserAgent()}
 	if old := s.extractToken(c); old != "" {
+		if m, ok := s.sessions.meta(old); ok {
+			meta = m
+		}
 		s.sessions.remove(old)
 	}
 	cfg := s.deps.Config.Snapshot()
@@ -188,7 +194,7 @@ func (s *Server) rotateCurrentSession(c *gin.Context) {
 		s.clearSessionCookies(c)
 		return
 	}
-	s.sessions.add(token, cfg.Auth.Username, ttl)
+	s.sessions.addWithMeta(token, cfg.Auth.Username, ttl, meta)
 	s.setSessionCookie(c, token)
 }
 

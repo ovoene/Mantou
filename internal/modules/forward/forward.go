@@ -17,6 +17,7 @@ import (
 	"mantou/internal/ipx"
 	"mantou/internal/logx"
 	"mantou/internal/module"
+	"mantou/internal/netguard"
 )
 
 // 极简端口转发：一条规则 = 监听端口 → 目标地址:端口（TCP/UDP，支持 IPv6↔IPv4）。
@@ -385,6 +386,9 @@ type runner struct {
 	acceptWarned   atomic.Bool  // 是否已就 Accept 暂时失败（退避重试）告警过一次
 	sourceWarned   atomic.Bool  // 是否已就单一来源达上限告警过一次
 
+	// dialWarn 拨号失败的 WARN 限频（见 logDialFailed）。
+	dialWarn logThrottle
+
 	// perSource 每个来源 IP 当前占用的连接/会话数（见 maxConnsPerSource）。
 	perSource sourceCounter
 
@@ -422,12 +426,57 @@ func (c *sourceCounter) dec(ip string) {
 	}
 }
 
-// sourceIP 取地址里的主机部分作为来源键。
+// sourceIP 取地址里的主机部分作为来源键：IPv4 是地址本身，IPv6 归到所在的 /64。
+//
+// 不能按单个 IPv6 地址计：一个 IPv6 用户手里通常就是一整个 /64，换一个后缀就是一个
+// 全新的"来源"，maxConnsPerSource 这道闸对他等于不存在——单个用户照样能把本端口与
+// 全模块的连接名额占满。口径与 Web 服务的限流、封禁一致（ipx.BucketString）。
 func sourceIP(addr string) string {
-	if host, _, err := net.SplitHostPort(addr); err == nil {
-		return host
+	host := ipx.RemoteHost(addr)
+	if ip := net.ParseIP(host); ip != nil {
+		return ipx.BucketString(ip)
 	}
-	return addr
+	return host
+}
+
+// dialWarnEvery 同一条规则两条"转发连接失败" WARN 之间至少隔多久。
+const dialWarnEvery = 5 * time.Minute
+
+// logThrottle 按时间间隔放行 WARN，并数出期间被压下了多少条。零值可用。
+type logThrottle struct {
+	mu         sync.Mutex
+	last       time.Time
+	suppressed int
+}
+
+// allow 返回这一条能否以 WARN 记录；能的话一并返回上次 WARN 之后被压下的条数。
+func (l *logThrottle) allow(now time.Time, every time.Duration) (ok bool, suppressed int) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if !l.last.IsZero() && now.Sub(l.last) < every {
+		l.suppressed++
+		return false, 0
+	}
+	l.last = now
+	suppressed, l.suppressed = l.suppressed, 0
+	return true, suppressed
+}
+
+// logDialFailed 记一次"转发连接失败"：每条规则每 dialWarnEvery 最多一条 WARN（带上期间被压下的次数），
+// 其余降为 DEBUG。
+//
+// 这条日志是匿名可触发的：后端一旦连不上，外面每连进来一次就是一条。日志默认只留 1000 条、
+// 轮转不留备份，于是约一千次连接就能把登录失败等审计记录整个冲掉（实测 123 次连接
+// 写出 123 条 WARN）。本文件其它会被外部连接触发的日志都是"首条 WARN、其后 DEBUG"，
+// 这里没有照搬"其后永远 DEBUG"：后端恢复之后再次宕机，管理员仍该在日志里看到。
+func (r *runner) logDialFailed(proto, remote string, err error) {
+	if ok, suppressed := r.dialWarn.allow(time.Now(), dialWarnEvery); ok {
+		r.log.Warn("转发连接失败", "rule", r.rule.Name, "remote", remote, "target", r.targetAddr(),
+			"proto", proto, "err", err.Error(), "suppressed", suppressed)
+		return
+	}
+	r.log.Debug("转发连接失败", "rule", r.rule.Name, "remote", remote, "target", r.targetAddr(),
+		"proto", proto, "err", err.Error())
 }
 
 // logSourceCapReached 单一来源达上限：首次 WARN，其后 DEBUG。
@@ -460,7 +509,13 @@ func (r *runner) resolveUDPTarget() (*net.UDPAddr, error) {
 		}
 		return nil, err
 	}
-	r.udpTarget = &net.UDPAddr{IP: net.IP(ips[0].Unmap().AsSlice()), Port: r.rule.TargetPort}
+	target := &net.UDPAddr{IP: net.IP(ips[0].Unmap().AsSlice()), Port: r.rule.TargetPort}
+	// 与 TCP 的 dialControl 同一道链路本地拦截（审计 S-03），看的是**解析之后**的地址：
+	// 目标写成域名、再解析到 169.254.169.254 也躲不过去。
+	if netguard.IsLinkLocal(target.IP) {
+		return nil, fmt.Errorf("%w：转发目标 %s 解析到 %s", netguard.ErrLinkLocalBlocked, r.rule.TargetHost, target.IP)
+	}
+	r.udpTarget = target
 	r.udpTargetAt = time.Now()
 	return r.udpTarget, nil
 }
@@ -476,7 +531,14 @@ var ErrPanelPortTarget = errors.New("已拦截指向本机面板管理端口的�
 // （仅局域网 / 拒绝名单 / 自动封禁）、登录限流的分桶和审计日志里的来源同时失效。
 // 所以最后一道放在连接真正建立的那一刻，看的是 DNS 解析之后的 IP——与 Web 服务的
 // dialGuard 同一个做法。UDP 不需要：面板只走 TCP。
-func (r *runner) dialControl(_, address string, _ syscall.RawConn) error {
+func (r *runner) dialControl(network, address string, c syscall.RawConn) error {
+	// 链路本地无条件拦（审计 S-03）：一条"本机端口 → 169.254.169.254:80"的转发规则，
+	// 等于把云主机的元数据接口（上面挂着实例的临时凭证）原样发布到公网；
+	// 目标写成一个解析到那里的域名也一样，所以看的是解析之后的地址。
+	// 口径与 Web 服务反代、netguard 共享出站一致：只拦链路本地，内网目标照常放行。
+	if err := netguard.BlockLinkLocal(network, address, c); err != nil {
+		return err
+	}
 	if r.panelPort == nil {
 		return nil
 	}
@@ -717,9 +779,14 @@ func (r *runner) handleTCP(client net.Conn, src string) {
 
 	started := time.Now()
 	dialer := net.Dialer{Timeout: dialTimeout, Control: r.dialControl}
-	upstream, err := dialer.Dial("tcp", r.targetAddr())
+	// 带上 runner 的 ctx：规则被停掉或改掉时，还在等后端（DNS 解析 + 最长 dialTimeout 的握手）
+	// 的拨号立刻返回，而不是让 stop() 的 wg.Wait() 陪它把超时等完。
+	upstream, err := dialer.DialContext(r.ctx, "tcp", r.targetAddr())
 	if err != nil {
-		r.log.Warn("转发连接失败", "rule", r.rule.Name, "remote", client.RemoteAddr().String(), "target", r.targetAddr(), "err", err.Error())
+		if r.ctx.Err() != nil {
+			return // 规则正在停：这次拨号是被我们自己取消的，不是后端的问题，不记失败
+		}
+		r.logDialFailed("tcp", client.RemoteAddr().String(), err)
 		// 这条连接已经注定失败了。如果对面是浏览器发来的网页请求，回一页统一样式的
 		// 错误页再关，免得只看到浏览器自己那句"无法访问此网站"（见 httperr.go）。
 		r.replyBackendDown(client)
@@ -906,7 +973,7 @@ func (r *runner) serveUDP(conn *net.UDPConn) {
 				r.conns.leave() // 名额已经占了，会话没建起来，就在这里还掉
 				r.perSource.dec(src)
 				smu.Unlock()
-				r.log.Warn("转发连接失败", "rule", r.rule.Name, "remote", key, "target", r.targetAddr(), "proto", "udp", "err", derr.Error())
+				r.logDialFailed("udp", key, derr)
 				continue
 			}
 			s = &udpSession{upstream: udpUp}

@@ -341,3 +341,64 @@ func TestCheckStaticRootRejectsAncestorsOfSensitiveDirs(t *testing.T) {
 		}
 	}
 }
+
+// 相对路径不能绕过系统目录校验：静态处理器按进程工作目录解析相对路径，
+// 工作目录是 "/"（systemd 单元没写 WorkingDirectory 时）时 "etc" 就是 /etc。
+// 原先系统目录那几道只认绝对路径，这里两种写法都直接放行了。
+func TestCheckStaticRootRejectsRelativeSensitivePaths(t *testing.T) {
+	data := t.TempDir()
+	cwd, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	// 跳到所在卷的根目录（Windows 上是 X:\，其余是 /），模拟 systemd 的默认工作目录。
+	t.Chdir(filepath.VolumeName(cwd) + string(filepath.Separator))
+	for _, bad := range []string{"etc", "etc/ssh", "./root", "var/log", "proc/self"} {
+		if err := CheckStaticRoot(bad, data); err == nil {
+			t.Errorf("工作目录为根时，相对路径 %q 实际指向系统目录，应被拒绝", bad)
+		}
+	}
+	// 从任意深的目录往上跳出去，落点同样是系统目录。
+	t.Chdir(data)
+	if err := CheckStaticRoot("../../../../../../../../../../etc", data); err == nil {
+		t.Error("用 .. 跳到根下的 etc 应被拒绝")
+	}
+	// 普通的相对站点目录照常可用。
+	site := filepath.Join(t.TempDir(), "www")
+	if err := os.MkdirAll(site, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(filepath.Dir(site))
+	if err := CheckStaticRoot("www", data); err != nil {
+		t.Errorf("相对的正常站点目录不应被拒：%v", err)
+	}
+}
+
+// macOS 上 /etc、/var 是 /private 下的链接；直接填真实路径也要拦。
+func TestCheckStaticRootRejectsDarwinPrivatePaths(t *testing.T) {
+	data := t.TempDir()
+	for _, bad := range []string{"/private/etc", "/private/var/db/dslocal", "/private/var/root", "/private", "/private/var", "/var/db"} {
+		if err := CheckStaticRoot(bad, data); err == nil {
+			t.Errorf("%q 应被拒绝", bad)
+		}
+	}
+	if err := CheckStaticRoot("/private/var/www", data); err != nil {
+		t.Errorf("/private/var/www 不是系统目录，不应被拒：%v", err)
+	}
+}
+
+// 审计 N-03 补入的几条：邮箱、计划任务队列、FreeBSD / Homebrew 的配置目录。
+func TestCheckStaticRootRejectsSpoolMailAndLocalEtc(t *testing.T) {
+	data := t.TempDir()
+	for _, bad := range []string{"/var/spool", "/var/spool/cron", "/var/mail/alice", "/usr/local/etc", "/usr/local/etc/ssh",
+		"/private/var/mail"} {
+		if err := CheckStaticRoot(bad, data); err == nil {
+			t.Errorf("%q 应被拒绝", bad)
+		}
+	}
+	for _, ok := range []string{"/usr/local/www/site", "/usr/local/share/site"} {
+		if err := CheckStaticRoot(ok, data); err != nil {
+			t.Errorf("%q 是正常的网站目录，不应被拒：%v", ok, err)
+		}
+	}
+}

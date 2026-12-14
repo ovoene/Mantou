@@ -576,7 +576,11 @@ func proxyHandler(m *Module, service string, ch config.WebChild) (http.Handler, 
 				out.Host = t.Host
 			}
 			if t.Path != "" && t.Path != "/" {
-				out.URL.Path = singleJoin(t.Path, out.URL.Path)
+				// Path 与 RawPath 必须一起改：只改 Path 的话 RawPath 与之对不上，
+				// url 包会丢弃 RawPath、按 Path 重新编码，访客请求里的 %2F 于是被还原成 /
+				// ——/repo/a%2Fb/file 到了后端就成了 /base/repo/a/b/file，
+				// GitLab、镜像仓库这类把 %2F 当作名字一部分的后端会找错资源（实测复现）。
+				out.URL.Path, out.URL.RawPath = joinURLPath(t, out.URL)
 			}
 			for k, v := range ch.Headers {
 				out.Header.Set(k, v)
@@ -940,6 +944,25 @@ func (s *statusWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
 		return hj.Hijack()
 	}
 	return nil, nil, fmt.Errorf("底层 ResponseWriter 不支持 Hijack")
+}
+
+// joinURLPath 把上游地址自带的路径 a 与访客请求的路径 b 拼起来，同时给出 Path 与 RawPath。
+// 与标准库 httputil.NewSingleHostReverseProxy 的同名内部函数同一口径：两边都没有特殊编码时
+// RawPath 留空（url 包会按 Path 自行编码）；任一边有时，按编码后的形态判断斜杠、分别拼出两份。
+func joinURLPath(a, b *url.URL) (path, rawpath string) {
+	if a.RawPath == "" && b.RawPath == "" {
+		return singleJoin(a.Path, b.Path), ""
+	}
+	apath, bpath := a.EscapedPath(), b.EscapedPath()
+	aslash := strings.HasSuffix(apath, "/")
+	bslash := strings.HasPrefix(bpath, "/")
+	switch {
+	case aslash && bslash:
+		return a.Path + strings.TrimPrefix(b.Path, "/"), apath + bpath[1:]
+	case !aslash && !bslash:
+		return a.Path + "/" + b.Path, apath + "/" + bpath
+	}
+	return a.Path + b.Path, apath + bpath
 }
 
 func singleJoin(a, b string) string {

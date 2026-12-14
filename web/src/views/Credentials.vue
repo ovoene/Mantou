@@ -54,10 +54,17 @@ function fieldLabel(key: string): string {
 }
 
 // 切换服务商时，重置 secrets 只保留新服务商需要的键。
+//
+// 脱敏占位符（******）一并清空：后端在服务商变了时不会把旧密钥还原过去（同名字段在两家
+// 服务商那里不是同一份凭证），占位符留在输入框里，看着像"已填好"，保存后那一项其实是空的。
+// 清空之后用户一眼就看得出要重新填。手动输入的明文照旧保留。
 function onProviderChange() {
   const c = r.editing.value as Credential
   const next: Record<string, string> = {}
-  for (const f of currentFields.value) next[f.key] = c.secrets?.[f.key] || ''
+  for (const f of currentFields.value) {
+    const v = c.secrets?.[f.key] || ''
+    next[f.key] = v === '******' ? '' : v
+  }
   c.secrets = next
 }
 

@@ -20,6 +20,7 @@ import (
 //   - 打开「允许未验签的更新包」、或更换更新包签名公钥的那一次提交（handleUpdateSettings）
 //   - 未验签的更新包上传（handleSelfUpdate），以及上传前的密码验证（handleSelfUpdateAuth）
 //   - 连私钥一起导出证书（handleExportCertWithKey）
+//   - 保存引入新静态站点根目录的 Web 服务之前的密码验证（handleStaticRootAuth）
 //
 // 之前这几处都不计数，理由写在 handleVerifyIdentity 上：只给其中一条加限制，攻击者换另一条
 // 接着试，界面上却多出一处会把人锁住的地方。那句话的另一半是「真要限，得几处一起限」，

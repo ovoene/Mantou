@@ -75,8 +75,8 @@ func banNow(f *Firewall, raw string, until time.Time, rounds int) {
 	p := ip(raw)
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.bans[ipx.Key(p)] = &entry{
-		ip: p.String(), firstHit: time.Now(), burstAt: time.Now(),
+	f.bans[ipx.BanKey(p)] = &entry{
+		ip: ipx.BucketString(p), firstHit: time.Now(), burstAt: time.Now(),
 		bannedAt: until.Add(-time.Minute), until: until, banRound: int32(rounds),
 	}
 	f.size.Store(int32(len(f.bans)))
@@ -1001,5 +1001,51 @@ func TestBanViewCarriesTrigger(t *testing.T) {
 	b := items[0]
 	if b.Reason != "tls-handshake" || b.Trigger != "burst" || b.TriggerSeconds != 3 || b.TriggerLimit != 2 {
 		t.Fatalf("触发原因应为 tls-handshake / burst / 3 秒 / 2 次，实际 %+v", b)
+	}
+}
+
+// 审计 R-02：IPv6 按 /64 记账——同一 /64 内换后缀累计到同一条，封禁覆盖整段；
+// 表满时可以挤掉未封禁的计数项，但生效中的封禁一条都不动。
+func TestNoteBucketsIPv6By64AndEvictsOnlyUnbanned(t *testing.T) {
+	gf := policy()
+	gf.BurstLimit = 2
+	f, _ := newTestFW(t, gf)
+	if f.Note(ip("2001:db8:7:7::1"), "x") {
+		t.Fatal("第一次不该触发封禁")
+	}
+	if !f.Note(ip("2001:db8:7:7::2"), "x") {
+		t.Fatal("同一 /64 内换后缀应累计计数并触发封禁")
+	}
+	if !f.isBanned(ip("2001:db8:7:7:abcd::9")) {
+		t.Fatal("封禁应覆盖整个 /64")
+	}
+	if f.isBanned(ip("2001:db8:7:8::1")) {
+		t.Fatal("相邻的 /64 不应被波及")
+	}
+	if !f.Unban("2001:db8:7:7::/64") {
+		t.Fatal("解除封禁应接受 /64 写法")
+	}
+
+	// 表满：先放一条生效封禁，再用大量各打一次的来源灌满。
+	banNow(f, "198.51.100.1", time.Now().Add(time.Hour), 1)
+	max := f.maxEntries(f.current())
+	for i := 0; i < max+50; i++ {
+		f.Note(net.IPv4(10, byte(i>>16), byte(i>>8), byte(i)).To4(), "x") // 局域网不计数
+		f.Note(net.IPv4(100, 64|byte(i>>16&0x3f), byte(i>>8), byte(i)), "x")
+	}
+	if !f.isBanned(ip("198.51.100.1")) {
+		t.Fatal("表满时生效中的封禁被挤掉了")
+	}
+	if n := len(f.bans); n > max {
+		t.Fatalf("条目数 %d 超出上限 %d", n, max)
+	}
+	// 新来源仍能建账（原逻辑在表满时直接放弃记账）。
+	if f.Note(ip("203.0.113.77"), "x"); !func() bool {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		_, ok := f.bans[ipx.BanKey(ip("203.0.113.77"))]
+		return ok
+	}() {
+		t.Fatal("表满后新来源应能挤掉未封禁的计数项、照常建账")
 	}
 }

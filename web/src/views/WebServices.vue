@@ -13,8 +13,10 @@ import { useNarrow } from '@/composables/useNarrow'
 import { usePolling } from '@/composables/usePolling'
 import { maxCountOf } from '@/api/limits'
 import { webServicesApi, actions, type WebAccessLog } from '@/api/resources'
+import { useAuthStore } from '@/stores/auth'
 
 const { t } = useI18n()
+const auth = useAuthStore()
 
 // 窄屏时子项表的操作列只剩一个「更多」按钮，列宽跟着收窄。
 // 父项那一行的三个操作也收进「更多」，不过那件事由 RowActions 自己判宽度。
@@ -57,8 +59,13 @@ interface Access {
 interface Child {
   id: string
   enabled: boolean
+  // 单独关掉这个子项的后端探测。配置里存的是"关"（零值 = 照常探测，旧配置不用迁移），
+  // 界面上的开关显示的是"开"，换算见 childProbeOn。旧配置可能没有这个字段。
+  probeDisabled?: boolean
   note: string
   domains: string[]
+  // 个性路径（入口路径）：只用于探测与列表链接，不参与路由；仅反代子项生效。旧配置可能没有这个字段。
+  entryPath?: string
   type: string
   upstreams: Upstream[]
   lb: string
@@ -82,6 +89,8 @@ interface Parent {
   port: number
   ipFamily: string
   probeInterval: number // 主动探测间隔（秒），作用于该父项下所有子项；默认 60
+  // 关掉该父项下全部子项的后端探测（同样存"关"，见 Child.probeDisabled）。
+  probeDisabled?: boolean
   children: Child[]
 }
 
@@ -114,8 +123,10 @@ function emptyChild(): Child {
   return {
     id: genChildId(),
     enabled: true,
+    probeDisabled: false,
     note: '',
     domains: [],
+    entryPath: '',
     type: 'proxy',
     upstreams: [{ url: '', weight: 1 }],
     lb: 'roundrobin',
@@ -142,7 +153,33 @@ function emptyChild(): Child {
   }
 }
 function emptyParent(): Parent {
-  return { name: '', enabled: true, port: 8080, ipFamily: 'both', probeInterval: 60, children: [emptyChild()] }
+  return {
+    name: '',
+    enabled: true,
+    port: 8080,
+    ipFamily: 'both',
+    probeInterval: 60,
+    probeDisabled: false,
+    children: [emptyChild()],
+  }
+}
+
+// ---- 后端探测开关 ----
+// 父项与子项各有一个开关，子项真正被探测要两者都开着（与后端 config.WebChild.ProbeEnabledUnder 同一个判定）：
+//   - 打开父项：其下全部子项一并打开，之后子项仍可单独关掉；
+//   - 关掉父项：其下全部子项一并关掉，且子项的开关变灰、不能单独打开。
+// "一并打开 / 关掉"是真的改写子项的值，而不只是显示上的联动：用户看到的开关状态与存下去的配置一致，
+// 再打开父项时也不会冒出一个"上次单独关过、现在还是关着"的意外。
+function childProbeOn(p: Parent, ch: Child): boolean {
+  return !p.probeDisabled && !ch.probeDisabled
+}
+function setParentProbe(p: Parent, on: boolean) {
+  p.probeDisabled = !on
+  for (const ch of p.children || []) ch.probeDisabled = !on
+}
+function setChildProbe(p: Parent, ch: Child, on: boolean) {
+  if (p.probeDisabled) return // 父项关着时子项不能单独打开（开关本身也是禁用的，这里再兜一道）
+  ch.probeDisabled = !on
 }
 
 const r = useResource<Parent>('webservices', emptyParent)
@@ -217,7 +254,12 @@ function hasConfiguredLink(ch: Child): boolean {
 // - 最近一次失败晚于（或等于）最近成功 → 红色闪烁「访问错误」（附状态码）；
 // - 已启用且配置了后端链接 → 绿色「正常」（即便尚未有任何访问记录，也给出明确状态）；
 // - 其余（未启用 / 未配置后端）→ 中性「未访问」。
-function linkInfo(row: Child): { text: string; type: 'success' | 'danger' | 'info'; blink: boolean } {
+function linkInfo(row: Child, parent?: Parent): { text: string; type: 'success' | 'danger' | 'info'; blink: boolean } {
+  // 关了探测：没有可说的链接状态。排在最前面，免得关掉之后、下一轮轮询之前，
+  // 还挂着关掉之前那次的红色「访问错误」（后端已经把那条状态清掉了，见 refreshProbeTargets）。
+  if (row.enabled && hasConfiguredLink(row) && parent && !childProbeOn(parent, row)) {
+    return { text: t('webservice.linkProbeOff'), type: 'info', blink: false }
+  }
   const st = childStatus.value[row.id]
   if (st && st.lastErr > 0 && st.lastErr >= st.lastOK) {
     // 状态 0 表示探测连接失败（无 HTTP 响应），区别于后端返回的 >=400 错误码。
@@ -257,10 +299,22 @@ function backendText(ch: Child): string {
   return us.length ? us.join(', ') : '—'
 }
 
-// 前端地址快捷打开：按子项是否启用 TLS 决定 http/https，并拼上父项监听端口。
+// 前端地址快捷打开：按子项是否启用 TLS 决定 http/https，并拼上父项监听端口；
+// 反代子项填了个性路径时再带上它，点开即是后端的隐藏入口。
 function frontendUrl(ch: Child, p: Parent, domain: string): string {
   const proto = ch.tls ? 'https' : 'http'
-  return `${proto}://${domain}:${p.port}`
+  return `${proto}://${domain}:${p.port}${entryPathOf(ch)}`
+}
+// 子项实际生效的个性路径：只有反代子项才用（切换过类型的子项可能还留着旧值）。
+//
+// 拼进链接之前再按后端 checkEntryPath 的字符集核一遍，不合规就不拼：后端保存时已经校验过，
+// 但配置文件可以被手改，而这一段是直接接在 "协议://域名:端口" 后面的——
+// 一个写成 "@evil.example" 的值会让浏览器把前面那截当成用户名、真正打开的是 evil.example。
+const ENTRY_PATH_SAFE = /^\/[A-Za-z0-9\-._~/]{0,255}$/
+function entryPathOf(ch: Child): string {
+  if (ch.type !== 'proxy') return ''
+  const p = (ch.entryPath || '').trim()
+  return ENTRY_PATH_SAFE.test(p) ? p : ''
 }
 // 后端真实地址（可点击打开）：反代为上游 URL、重定向为目标 URL；静态站点为本地路径，不可直接打开。
 function backendUrls(ch: Child): string[] {
@@ -287,7 +341,7 @@ const childView = computed(() => {
   >()
   for (const p of r.list.value as Parent[]) {
     for (const ch of p.children || []) {
-      map.set(ch, { link: linkInfo(ch), backends: backendUrls(ch) })
+      map.set(ch, { link: linkInfo(ch, p), backends: backendUrls(ch) })
     }
   }
   return map
@@ -295,7 +349,10 @@ const childView = computed(() => {
 
 // 查表取派生数据；取不到就现算（见上面关于身份的说明）。
 function viewOf(ch: Child) {
-  return childView.value.get(ch) || { link: linkInfo(ch), backends: backendUrls(ch) }
+  const cached = childView.value.get(ch)
+  if (cached) return cached
+  const parent = (r.list.value as Parent[]).find((p) => (p.children || []).includes(ch))
+  return { link: linkInfo(ch, parent), backends: backendUrls(ch) }
 }
 
 // 后端地址渲染成可点击链接：缺协议前缀时浏览器会当作相对路径（点开跳到当前页），
@@ -414,6 +471,9 @@ function addChild() {
   // 按钮的禁用状态与"打开之后弹窗里已有几个"不是同一个判断。
   if (maxChildren.value > 0 && e.children.length >= maxChildren.value) return
   const c = emptyChild()
+  // 父项关着探测时，新加的子项也是关的：与"父项关闭时子项全部关闭"一致，
+  // 存下去的配置不会出现"父项关、子项开"这种自相矛盾的组合。
+  c.probeDisabled = !!e.probeDisabled
   e.children.push(c)
   activeChildPanels.value.push(c.id)
 }
@@ -481,7 +541,87 @@ async function saveParent() {
     ElMessage.warning(t('webservice.dupParent'))
     return
   }
-  await r.save()
+  // 引入了新的静态根目录：后端要先验一次当前密码（见 static_root_auth.go），这里先把密码框弹出来，
+  // 免得填完一整页、点了保存才收到一个 403。判断口径与后端一致：当前配置里任何一个子项用过的
+  // 目录都不算新的。后端才是那道闸——这里判断漏了，保存会被拒，列表刷新之后再点一次就会问密码。
+  if (newStaticRoots(e).length > 0) {
+    rootAuthPassword.value = ''
+    rootAuthError.value = ''
+    rootAuthVisible.value = true
+    return
+  }
+  await saveAndRefresh()
+}
+
+// 保存失败时刷新一次列表：失败可能就是因为页面上的列表旧了（别处刚改过根目录），
+// 下一次点保存要按最新的列表重新判断要不要问密码。
+async function saveAndRefresh() {
+  if (!(await r.save())) await r.load({ silent: true })
+}
+
+// 根目录的比较口径：去空白、统一斜杠方向、去掉末尾的分隔符。只许比后端（staticRootKey）
+// 判得更严、不许更松——这里判成"已有"、后端却认为是新的，保存会被拒，而刷新列表之后
+// 这里还是判成"已有"，用户就永远等不到那个密码框。所以大小写一律区分：Windows 上
+// 只差大小写的写法会多问一次密码，代价只是多输一次。
+function rootKey(root: string): string {
+  let k = (root || '').trim().replace(/\\/g, '/')
+  while (k.length > 1 && k.endsWith('/')) k = k.slice(0, -1)
+  return k
+}
+
+function newStaticRoots(e: Parent): string[] {
+  const known = new Set<string>()
+  for (const p of r.list.value as Parent[]) {
+    for (const ch of p.children || []) {
+      const k = rootKey(ch.static?.root || '')
+      if (k) known.add(k)
+    }
+  }
+  const out: string[] = []
+  for (const ch of e.children) {
+    if (ch.type !== 'static') continue
+    const k = rootKey(ch.static?.root || '')
+    if (k && !known.has(k) && !out.includes(k)) out.push(k)
+  }
+  return out
+}
+
+// ---- 设置新静态根目录前的密码验证 ----
+// 与「关于」页上传更新包前那道同一种做法：验对了后端给这条会话发一份一次性授权，
+// 紧接着的保存用掉它；前端不留密码。
+const rootAuthVisible = ref(false)
+const rootAuthPassword = ref('')
+const rootAuthError = ref('')
+const rootAuthChecking = ref(false)
+const rootAuthInputRef = ref<{ focus: () => void } | null>(null)
+useCloseOnLeave(rootAuthVisible)
+
+async function confirmRootAuth() {
+  if (rootAuthChecking.value || !rootAuthVisible.value) return
+  const password = rootAuthPassword.value
+  if (!password) {
+    rootAuthError.value = t('webservice.rootAuthEmpty')
+    return
+  }
+  rootAuthChecking.value = true
+  rootAuthError.value = ''
+  try {
+    await actions.staticRootAuth(auth.username, password)
+  } catch (e: any) {
+    // 403 就是密码不对；429 是错太多次被锁了一阵，照后端原话说。
+    rootAuthError.value = e?.status === 403 ? t('webservice.rootAuthWrong') : e?.message || t('common.failed')
+    rootAuthPassword.value = ''
+    return
+  } finally {
+    rootAuthChecking.value = false
+  }
+  rootAuthVisible.value = false
+  await saveAndRefresh()
+}
+
+function onRootAuthClosed() {
+  rootAuthPassword.value = ''
+  rootAuthError.value = ''
 }
 
 // ---- 连接日志对话框 ----
@@ -655,7 +795,7 @@ useCloseOnLeave(logsVisible)
                   :href="frontendUrl(row, p, d)"
                   target="_blank"
                   rel="noopener noreferrer"
-                >{{ d }}</a>
+                >{{ d }}{{ entryPathOf(row) }}</a>
               </span>
             </template>
           </el-table-column>
@@ -754,12 +894,23 @@ useCloseOnLeave(logsVisible)
               <el-switch v-model="(r.editing.value as Parent).enabled" />
             </el-form-item>
             <el-form-item :label="t('webservice.probeInterval')">
-              <el-select v-model="(r.editing.value as Parent).probeInterval" style="width: 100%">
+              <el-select
+                v-model="(r.editing.value as Parent).probeInterval"
+                :disabled="(r.editing.value as Parent).probeDisabled"
+                style="width: 100%"
+              >
                 <el-option v-for="v in probeIntervalOptions" :key="v" :label="`${v}s`" :value="v" />
               </el-select>
             </el-form-item>
+            <el-form-item :label="t('webservice.probeSwitch')">
+              <el-switch
+                :model-value="!(r.editing.value as Parent).probeDisabled"
+                @update:model-value="(v: string | number | boolean) => setParentProbe(r.editing.value as Parent, !!v)"
+              />
+            </el-form-item>
           </div>
           <div class="field-hint">{{ t('webservice.probeIntervalHint') }}</div>
+          <div class="field-hint">{{ t('webservice.probeSwitchHint') }}</div>
         </div>
 
         <!-- 子项列表：仅保留「+ 添加子项」，粗边框分段 -->
@@ -774,17 +925,20 @@ useCloseOnLeave(logsVisible)
             </el-button>
           </div>
 
-        <el-collapse v-model="activeChildPanels">
+        <el-collapse v-model="activeChildPanels" class="child-collapse">
+          <!-- 每个子项的标题栏一层淡色，蓝、青两色交替（见 .child-panel）：子项一多，
+               光靠一条分隔线分不清谁是谁。展开后的内容区保持原来的底色。 -->
           <el-collapse-item
             v-for="(ch, ci) in (r.editing.value as Parent).children"
             :key="ch.id"
             :name="ch.id"
+            :class="['child-panel', `tint-${ci % 2}`]"
           >
             <template #title>
               <span class="child-panel-title">{{ childTitle(ch, ci) }}</span>
             </template>
 
-            <div class="grid3">
+            <div class="grid4">
               <el-form-item :label="t('webservice.childNote')">
                 <el-input v-model="ch.note" />
               </el-form-item>
@@ -798,6 +952,23 @@ useCloseOnLeave(logsVisible)
               <el-form-item :label="t('common.status')">
                 <el-switch v-model="ch.enabled" />
               </el-form-item>
+              <el-form-item :label="t('webservice.probeSwitch')">
+                <!-- 父项关了探测时这里是灰的、拨不动。包一层 span 是为了让提示在禁用状态下也弹得出来
+                     （禁用的开关自己不响应鼠标事件）。 -->
+                <el-tooltip
+                  :content="t('webservice.probeParentOff')"
+                  :disabled="!(r.editing.value as Parent).probeDisabled"
+                  placement="top"
+                >
+                  <span class="probe-switch-wrap">
+                    <el-switch
+                      :model-value="childProbeOn(r.editing.value as Parent, ch)"
+                      :disabled="(r.editing.value as Parent).probeDisabled"
+                      @update:model-value="(v: string | number | boolean) => setChildProbe(r.editing.value as Parent, ch, !!v)"
+                    />
+                  </span>
+                </el-tooltip>
+              </el-form-item>
             </div>
 
             <!-- 前端地址：输入框长度拉满（整行）。 -->
@@ -810,6 +981,19 @@ useCloseOnLeave(logsVisible)
 
             <!-- 后端：反向代理 -->
             <template v-if="ch.type === 'proxy'">
+              <!-- 个性路径：紧跟前端地址，二者合起来就是访客打开的那个入口。 -->
+              <div class="row mt-glass">
+                <el-form-item :label="t('webservice.entryPath')" style="flex: 1; margin-bottom: 0">
+                  <el-input
+                    v-model="ch.entryPath"
+                    :placeholder="t('webservice.entryPathPlaceholder')"
+                    maxlength="2048"
+                    clearable
+                  />
+                </el-form-item>
+              </div>
+              <p class="mt-subtle hint-block">{{ t('webservice.entryPathHint') }}</p>
+
               <div class="back-head">
                 <span>{{ t('webservice.upstreams') }}</span>
               </div>
@@ -1034,6 +1218,38 @@ useCloseOnLeave(logsVisible)
       </template>
     </el-dialog>
 
+    <!-- 设置新静态根目录前的密码验证 -->
+    <el-dialog
+      v-model="rootAuthVisible"
+      :title="t('webservice.rootAuthTitle')"
+      width="min(420px, 94vw)"
+      append-to-body
+      :close-on-click-modal="false"
+      @opened="rootAuthInputRef?.focus()"
+      @closed="onRootAuthClosed"
+    >
+      <p class="root-auth-desc">{{ t('webservice.rootAuthDesc', { user: auth.username }) }}</p>
+      <!-- 表单里只有这一个输入框，回车会触发 submit：由它来提交，不另挂 keyup.enter -->
+      <el-form label-position="top" @submit.prevent="confirmRootAuth">
+        <el-form-item :label="t('webservice.rootAuthPassword')" :error="rootAuthError">
+          <el-input
+            ref="rootAuthInputRef"
+            v-model="rootAuthPassword"
+            type="password"
+            show-password
+            autocomplete="off"
+            @input="rootAuthError = ''"
+          />
+        </el-form-item>
+      </el-form>
+      <template #footer>
+        <el-button @click="rootAuthVisible = false">{{ t('common.cancel') }}</el-button>
+        <el-button type="primary" :loading="rootAuthChecking || r.saving.value" @click="confirmRootAuth">
+          {{ t('common.confirm') }}
+        </el-button>
+      </template>
+    </el-dialog>
+
     <!-- 连接日志对话框 -->
     <el-dialog v-model="logsVisible" :title="t('webservice.logsTitle')" width="min(1000px, 94vw)" append-to-body :close-on-click-modal="false">
       <p class="mt-subtle hint-block logs-sub">{{ logsTitle }}</p>
@@ -1147,6 +1363,47 @@ useCloseOnLeave(logsVisible)
 .child-panel-title {
   font-weight: 600;
 }
+/* 子项面板：只给标题栏叠一层淡色，主题色与点缀色两色交替，相邻子项永远不同色；
+ * 展开后的内容区不上色，保持 Element 原来的底色（--el-collapse-content-bg-color）。
+ * 只用这两种冷色调：暖黄在浅色底上太跳；淡紫在这个浓度下又和主题蓝几乎分不开。
+ * 用 color-mix 与原底色混合而不是写死浅色：暗色主题下同样只是淡淡一层；换了主题色，第一种色调跟着变。 */
+.child-collapse {
+  border: none;
+}
+.child-panel {
+  --child-tint: var(--mt-primary);
+  margin-bottom: 10px;
+  border: 1px solid color-mix(in srgb, var(--child-tint) 20%, transparent);
+  border-radius: var(--mt-radius-sm);
+  overflow: hidden;
+}
+.child-panel:last-child {
+  margin-bottom: 0;
+}
+.child-panel.tint-1 {
+  --child-tint: var(--mt-accent);
+}
+.child-panel :deep(.el-collapse-item__header) {
+  padding: 0 12px;
+  border-bottom: none;
+  background: color-mix(
+    in srgb,
+    var(--child-tint) 7%,
+    var(--el-collapse-header-bg-color, var(--el-fill-color-blank))
+  );
+}
+.child-panel :deep(.el-collapse-item__wrap) {
+  border-bottom: none;
+}
+.child-panel.is-active :deep(.el-collapse-item__header) {
+  border-bottom: 1px solid color-mix(in srgb, var(--child-tint) 20%, transparent);
+}
+.child-panel :deep(.el-collapse-item__content) {
+  padding: 12px 12px 14px;
+}
+.probe-switch-wrap {
+  display: inline-flex;
+}
 .child-foot {
   display: flex;
   justify-content: flex-end;
@@ -1193,6 +1450,14 @@ useCloseOnLeave(logsVisible)
  * 写成 .hint-block.logs-sub 是为了不依赖两条单类选择器的先后顺序。 */
 .hint-block.logs-sub {
   margin-top: 0;
+}
+/* 设置新静态根目录前的密码框说明：与「关于」页上传前那道密码框（.auth-desc）同一个样子。
+ * 不复用 hint-block，理由同上：它是对话框正文的第一个元素，-4px 会把它顶进标题栏。 */
+.root-auth-desc {
+  font-size: 13px;
+  line-height: 1.6;
+  color: var(--mt-text);
+  margin: 0 0 12px;
 }
 /* 连接日志：来源列 IP 淡蓝（与总览程序日志一致），请求列仅事件类型；被 IP 规则拒绝的行整格标红。 */
 .ws-log-ip {

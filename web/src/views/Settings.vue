@@ -20,10 +20,16 @@ import { fmtTime, fmtTimeMs, fmtBytes } from '@/composables/useResource'
 import { useCloseOnLeave } from '@/composables/useCloseOnLeave'
 import { useNarrow } from '@/composables/useNarrow'
 import { useAppearanceStore, applyAppearance } from '@/stores/appearance'
+import BunMascot from '@/components/BunMascot.vue'
+import LoginSessions from '@/components/LoginSessions.vue'
 import {
   defaultAppearance,
   cloneAppearance,
   applyPreset,
+  matchPreset,
+  MASCOTS,
+  mascotOf,
+  type MascotKind,
   APPEARANCE_PRESETS,
   type Appearance,
   type AppearancePreset,
@@ -759,17 +765,16 @@ const bgFollowTheme = computed({
 })
 
 // 配色预设：点一下就把主题色、背景、卡片圆角与不透明度换成那一套（仍要点「保存」才生效）。
-// 当前选中的是哪一套，按背景渐变与主色一起判断：用户在预设基础上改过颜色，就不再高亮。
-const activePreset = computed(() =>
-  APPEARANCE_PRESETS.find(
-    (p) =>
-      local.background.type === 'gradient' &&
-      local.background.value === p.gradient &&
-      local.colors.primary.toLowerCase() === p.colors.primary,
-  )?.key,
-)
+// 当前用的是哪一套见 matchPreset：用户在预设基础上改过颜色，就不再高亮，标题旁显示「自定义配色」。
+const activePreset = computed(() => matchPreset(local)?.key)
 function pickPreset(p: AppearancePreset) {
   applyPreset(local, p)
+}
+
+// 吉祥物：和配色一样，点了先预览（侧栏、背景里那只立刻换），点「保存」才生效。
+const activeMascot = computed(() => mascotOf(local))
+function pickMascot(k: MascotKind) {
+  local.mascot = k
 }
 
 // 任意改动都实时写入 :root，达成所见即所得的预览。
@@ -778,6 +783,7 @@ function pickPreset(p: AppearancePreset) {
 watch(local, () => {
   if (restoring) return
   applyAppearance(cloneAppearance(local))
+  appStore.mascotPreview = mascotOf(local)
 }, { deep: true })
 
 async function uploadBg(opt: any) {
@@ -1226,6 +1232,7 @@ function restoreSavedAppearance() {
   try {
     Object.assign(local, cloneAppearance(appStore.appearance))
     applyAppearance(appStore.appearance)
+    appStore.mascotPreview = null
   } finally {
     // 深度 watch 是 pre-flush（下一拍才执行），所以标志不能立刻放下，
     // 必须等这一批调度队列冲刷完——否则抑制不到上面那次赋值触发的回调。
@@ -1273,6 +1280,14 @@ useCloseOnLeave(exportVisible)
               </el-form-item>
 
               <el-form-item :label="t('settings.presets')">
+                <div class="preset-current">
+                  <span class="dot" :class="{ custom: !activePreset }"></span>
+                  {{
+                    activePreset
+                      ? t('settings.presetCurrent', { name: t('settings.preset_' + activePreset) })
+                      : t('settings.presetCustom')
+                  }}
+                </div>
                 <div class="preset-row">
                   <button
                     v-for="p in APPEARANCE_PRESETS"
@@ -1286,8 +1301,34 @@ useCloseOnLeave(exportVisible)
                     <span class="preset-swatch" :style="{ backgroundImage: p.gradient }">
                       <i :style="{ background: p.colors.primary }"></i>
                       <i :style="{ background: p.colors.accent }"></i>
+                      <b v-if="activePreset === p.key" class="preset-check" aria-hidden="true">
+                        <svg viewBox="0 0 16 16"><path d="M3.5 8.5l3 3 6-7" /></svg>
+                      </b>
                     </span>
                     <span class="preset-name">{{ t('settings.preset_' + p.key) }}</span>
+                  </button>
+                </div>
+              </el-form-item>
+
+              <el-form-item :label="t('settings.mascot')">
+                <div class="preset-current">{{ t('settings.mascotHint') }}</div>
+                <div class="preset-row">
+                  <button
+                    v-for="k in MASCOTS"
+                    :key="k"
+                    type="button"
+                    class="preset mascot-opt"
+                    :class="{ active: activeMascot === k }"
+                    :aria-pressed="activeMascot === k"
+                    @click="pickMascot(k)"
+                  >
+                    <span class="mascot-swatch">
+                      <BunMascot :kind="k" bare />
+                      <b v-if="activeMascot === k" class="preset-check" aria-hidden="true">
+                        <svg viewBox="0 0 16 16"><path d="M3.5 8.5l3 3 6-7" /></svg>
+                      </b>
+                    </span>
+                    <span class="preset-name">{{ t('settings.mascot_' + k) }}</span>
                   </button>
                 </div>
               </el-form-item>
@@ -1570,6 +1611,9 @@ useCloseOnLeave(exportVisible)
               {{ t('common.save') }}
             </el-button>
           </el-form-item>
+
+          <el-divider content-position="left">{{ t('loginDevices.title') }}</el-divider>
+          <LoginSessions />
 
           <el-divider content-position="left">{{ t('settings.fwTitle') }}</el-divider>
           <el-alert
@@ -2093,10 +2137,51 @@ useCloseOnLeave(exportVisible)
 </template>
 
 <style scoped>
+.preset-current {
+  flex-basis: 100%;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 8px;
+  font-size: 13px;
+  color: var(--mt-text-soft);
+}
+.preset-current .dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--mt-primary);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--mt-primary) 20%, transparent);
+}
+.preset-current .dot.custom {
+  background: var(--mt-warning);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--mt-warning) 22%, transparent);
+}
 .preset-row {
   display: flex;
   flex-wrap: wrap;
   gap: 10px;
+}
+.preset-check {
+  position: absolute;
+  top: 5px;
+  right: 5px;
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  display: grid;
+  place-items: center;
+  background: var(--mt-primary);
+  box-shadow: 0 2px 6px color-mix(in srgb, var(--mt-primary) 45%, transparent);
+}
+.preset-check svg {
+  width: 12px;
+  height: 12px;
+  fill: none;
+  stroke: #fff;
+  stroke-width: 2.2;
+  stroke-linecap: round;
+  stroke-linejoin: round;
 }
 .preset {
   display: flex;
@@ -2119,7 +2204,25 @@ useCloseOnLeave(exportVisible)
 .preset.active {
   border-color: var(--mt-primary);
   box-shadow: 0 0 0 2px color-mix(in srgb, var(--mt-primary) 22%, transparent);
-  color: var(--mt-text);
+  background: color-mix(in srgb, var(--mt-primary) 7%, transparent);
+  color: var(--mt-primary);
+  font-weight: 600;
+}
+.mascot-swatch {
+  position: relative;
+  display: flex;
+  align-items: flex-end;
+  justify-content: center;
+  width: 72px;
+  height: 44px;
+  border-radius: 8px;
+  overflow: hidden;
+  background: color-mix(in srgb, var(--mt-primary) 8%, transparent);
+}
+.mascot-swatch :deep(.mascot-svg) {
+  width: 60px;
+  height: auto;
+  margin-bottom: -1px;
 }
 .preset-swatch {
   position: relative;

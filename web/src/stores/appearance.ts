@@ -1,11 +1,13 @@
 import { defineStore } from 'pinia'
-import { ref } from 'vue'
+import { computed, ref } from 'vue'
 import api, { withBase } from '@/api/client'
 import {
   type Appearance,
   defaultAppearance,
   cloneAppearance,
   isBuiltinLightGradient,
+  mascotOf,
+  type MascotKind,
 } from './appearanceTypes'
 
 const CACHE_KEY = 'mantou.appearance'
@@ -176,6 +178,11 @@ export function applyAppearance(a: Appearance) {
 
 export const useAppearanceStore = defineStore('appearance', () => {
   const appearance = ref<Appearance>(defaultAppearance())
+  // 设置页里正在预览、还没保存的吉祥物；离开设置页时清回 null（见 Settings.vue 的
+  // restoreSavedAppearance）。配色的预览是直接写 :root 的，吉祥物不是样式，只能放在这里。
+  const mascotPreview = ref<MascotKind | null>(null)
+  // 当前该显示哪只吉祥物：预览优先，否则取已保存的（没设过就是小猫咪）。
+  const mascot = computed<MascotKind>(() => mascotPreview.value ?? mascotOf(appearance.value))
   // synced 本次页面加载有没有真的从服务端取到过外观。取到之后就不必再取：
   // 外观只在设置页改，改的那一刻 save() 自己会更新。
   const synced = ref(false)
@@ -260,5 +267,5 @@ export const useAppearanceStore = defineStore('appearance', () => {
     }
   }
 
-  return { appearance, applyLocalCache, fetch, ensureFetched, preview, save, reset }
+  return { appearance, mascot, mascotPreview, applyLocalCache, fetch, ensureFetched, preview, save, reset }
 })

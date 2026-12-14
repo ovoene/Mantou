@@ -2,6 +2,7 @@ package server
 
 import (
 	"net/http"
+	"slices"
 	"strings"
 
 	"github.com/gin-gonic/gin"
@@ -47,8 +48,17 @@ func (s *Server) handleUpdateAppearance(c *gin.Context) {
 	respondOK(c, in)
 }
 
+// validMascots 可选的吉祥物形象，第一个是默认值。
+// 与前端 web/src/stores/appearanceTypes.ts 的 MASCOTS 必须一致。
+var validMascots = []string{"cat", "dog", "bunny", "panda", "chick"}
+
 // sanitizeAppearance 修正越界数值，避免前端异常值破坏界面。
 func sanitizeAppearance(a *config.Appearance) {
+	// 吉祥物只收认得的几种，其余（空串、手改的值、导入的第三方备份）一律回落到默认。
+	if !slices.Contains(validMascots, a.Mascot) {
+		a.Mascot = validMascots[0]
+	}
+
 	if a.ThemeMode != "light" && a.ThemeMode != "dark" && a.ThemeMode != "auto" {
 		a.ThemeMode = "auto"
 	}

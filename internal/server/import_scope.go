@@ -321,6 +321,62 @@ func checkImportCertRefs(merged *config.Config, sc importScope) error {
 	return fmt.Errorf("%s", strings.Join(problems, "；"))
 }
 
+// checkImportCertUsable 在证书文件已经恢复（装进证书模块）之后，确认启用中的面板 /
+// 消息路由 HTTPS 引用的证书真的用得上：在导入后的配置里是启用的、证书对能加载、
+// 覆盖所配的访问域名（审计 L-02）。
+//
+// checkImportCertRefs 只核对 ID 存在。可面板启动时证书被禁用（ResolveID 不认禁用证书）、
+// 文件加载不了、或证书不覆盖访问域名，任何一条都会让面板监听不起来，进程随之退出
+// ——导入当时一切正常，下一次重启才"进不去面板"。保存设置那条路径早就逐条查了这几项
+// （见 handleUpdateSettings / resolveWebhookHTTPS），导入是唯一漏掉的入口。
+//
+// 只查这次导入可能改动到的引用：引用方或证书在勾选范围里。没勾的那一侧是本机现状，
+// 它若本来就有问题，不该挡住一次不相干的导入（比如只导计划任务）。
+func (s *Server) checkImportCertUsable(merged *config.Config, sc importScope) error {
+	if merged == nil || s.deps.Cert == nil {
+		return nil
+	}
+	type ref struct {
+		where, certID, domain string
+	}
+	var refs []ref
+	if merged.Panel.HTTPS.Enabled && (sc[modPanel] || sc[modCert]) {
+		refs = append(refs, ref{"面板 HTTPS", merged.Panel.HTTPS.CertID, merged.Panel.HTTPS.Domain})
+	}
+	if merged.Webhook.HTTPS.Enabled && (sc[modMessage] || sc[modCert]) {
+		refs = append(refs, ref{"消息路由 HTTPS", merged.Webhook.HTTPS.CertID, merged.Webhook.Domain})
+	}
+	var problems []string
+	for _, r := range refs {
+		var cert *config.Certificate
+		for i := range merged.Certs {
+			if merged.Certs[i].ID == r.certID {
+				cert = &merged.Certs[i]
+				break
+			}
+		}
+		if cert == nil {
+			continue // 证书不存在由 checkImportCertRefs 报，那里的建议更具体
+		}
+		if !cert.Enabled {
+			problems = append(problems, fmt.Sprintf("%s 引用的证书「%s」在导入后是禁用状态", r.where, cert.Name))
+			continue
+		}
+		domain, err := normalizePanelDomain(r.domain)
+		if err != nil {
+			problems = append(problems, fmt.Sprintf("%s 的访问域名无效", r.where))
+			continue
+		}
+		if err := s.deps.Cert.CheckUsable(*cert, domain); err != nil {
+			problems = append(problems, fmt.Sprintf("%s 引用的证书「%s」不可用：%v", r.where, cert.Name, err))
+		}
+	}
+	if len(problems) == 0 {
+		return nil
+	}
+	return fmt.Errorf("%s", strings.Join(problems, "；"))
+}
+
 // warnDanglingRefs 把合并后仍然悬空的"软引用"记进日志。
 //
 // 这些引用悬空不影响启动，只在真正用到时失败（证书续期拿不到凭证、DDNS 更新鉴权失败、

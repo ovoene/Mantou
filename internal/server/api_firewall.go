@@ -2,7 +2,6 @@ package server
 
 import (
 	"fmt"
-	"net"
 	"net/http"
 
 	"github.com/gin-gonic/gin"
@@ -100,7 +99,7 @@ func (s *Server) handleClearFirewallBans(c *gin.Context) {
 	// 请求体可以为空（表示全部解除），因此解析失败不当错误处理。
 	_ = c.ShouldBindJSON(&req)
 	if req.IP != "" {
-		if net.ParseIP(req.IP) == nil {
+		if ipx.ParseBanTarget(req.IP) == nil {
 			respondError(c, http.StatusBadRequest, "IP 地址无效")
 			return
 		}

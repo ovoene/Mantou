@@ -139,6 +139,8 @@ type Server struct {
 	selfUpdateMu sync.Mutex
 	// updateAuth 上传更新包前验过密码、手上有一次性授权的会话（见 api_update_auth.go）。零值可用。
 	updateAuth updateAuthGrants
+	// staticRootAuth 保存引入新静态根目录的 Web 服务前验过密码的会话（见 static_root_auth.go）。零值可用。
+	staticRootAuth updateAuthGrants
 	// bodyLimits 上传型路由的请求体上限，键是 gin 的完整路由（含访问路径前缀）。
 	// 由 registerUpload 在注册路由时填入；其余路由用 panelBodyLimit。
 	bodyLimits map[string]int64
@@ -298,6 +300,10 @@ func (s *Server) registerRoutes(r *gin.Engine) {
 			authed.POST("/auth/session/close", s.handleSessionClose)
 			authed.GET("/auth/me", s.handleMe)
 			authed.POST("/auth/account", s.handleChangeAccount)
+			// 登录设备：列出仍有效的会话，单独踢下线或一键注销其他设备（见 api_sessions.go）。
+			authed.GET("/auth/sessions", s.handleListSessions)
+			authed.POST("/auth/sessions/revoke", s.handleRevokeSession)
+			authed.POST("/auth/sessions/revoke-others", s.handleRevokeOtherSessions)
 			// 敏感操作动手前先验一次身份（当前用在导入配置的认证弹窗）。
 			// 它只负责把失败提前，不替代各接口自己那道校验。
 			authed.POST("/auth/verify", s.handleVerifyIdentity)
@@ -341,6 +347,7 @@ func (s *Server) registerRoutes(r *gin.Engine) {
 			authed.GET("/meta/update-check", s.handleUpdateCheck)
 			// 上传更新包前的密码验证：验对了给这条会话发一份一次性授权（见 api_update_auth.go）。
 			authed.POST("/meta/self-update/auth", s.handleSelfUpdateAuth)
+			authed.POST("/meta/static-root/auth", s.handleStaticRootAuth)
 			s.registerUpload(authed, "/meta/self-update", maxUpdatePackageBytes+maxUpdateSignatureBytes+bodyLimitSlack, s.handleSelfUpdate)
 
 			s.registerResourceRoutes(authed)

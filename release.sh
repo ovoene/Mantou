@@ -78,7 +78,7 @@ info "远程仓库：${REPO_URL}"
 # 署名行也能落在末尾（单行 git commit -m 做不到）。
 MSG_FILE="commit-message.txt"
 CO_AUTHOR="Co-Authored-By: Claude Opus 5 <noreply@anthropic.com>"
-DEFAULT_MSG="release: ${APP_VER}"
+DEFAULT_MSG="======版本更新与细节优化======"
 
 if [ -f "$MSG_FILE" ]; then
   info "沿用已存在的 ${MSG_FILE}（上一次跑到一半退出时留下的）"
@@ -246,6 +246,17 @@ if [ -n "$CRED_HITS" ]; then
   echo "$CRED_HITS" | sed 's/^/    /'
   echo ""
   err "先确认 .gitignore 是否被改动过；确实该提交的话，用 git rm --cached 移出暂存区再重跑。"
+  exit 1
+fi
+
+# 第二道兜底：本地打包发布工具（tools/ 下的源码与根目录的 Mantou打包发布.exe）以及任何 .exe
+# 只留在本机，不上传 GitHub。同样不只靠 .gitignore，按索引再拦一次。
+TOOL_HITS="$(git ls-files -c | grep -Ei '^tools/|\.exe~?$' || true)"
+if [ -n "$TOOL_HITS" ]; then
+  err "暂存区里有本地打包发布工具或 exe 文件，已中止发布（它们只留在本机）："
+  echo "$TOOL_HITS" | sed 's/^/    /'
+  echo ""
+  err "确认 .gitignore 里的 /tools/ 与 *.exe 两条仍在，再用 git rm -r --cached <路径> 移出暂存区后重跑。"
   exit 1
 fi
 

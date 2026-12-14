@@ -30,6 +30,9 @@ func (s *Server) registerActions(g *gin.RouterGroup) {
 	// 候选网卡列表挂在 /meta 下而不是 /wol/interfaces：后者与 CRUD 的 /wol/:id
 	// 在路由树的同一层冲突（同 /web/* 与 /webservices/:id 的取舍）。
 	g.GET("/meta/wol-interfaces", s.handleWOLInterfaces)
+	// 「马上探一轮在线状态」：打开唤醒页时调一次，免得列表先显示半分钟前的结论。
+	// 同样挂在 /meta 下，理由同上。
+	g.POST("/meta/wol-probe", s.handleWOLProbe)
 	// Web 服务运行态：各子项活跃连接数、子项访问（连接）日志。
 	// 使用 /web/* 前缀避免与 /webservices/:id 的 CRUD 路由冲突。
 	g.GET("/web/stats", s.handleWebStats)
@@ -91,6 +94,13 @@ func (s *Server) handleWOLInterfaces(c *gin.Context) {
 	respondOK(c, wol.Interfaces())
 }
 
+// handleWOLProbe 让在线检测马上探一轮。只是投递一个信号：重复调用会被合并，
+// 探测本身在后台跑，结果随列表下一次刷新带回。
+func (s *Server) handleWOLProbe(c *gin.Context) {
+	s.deps.WOL.ProbeNow()
+	respondOK(c, gin.H{"ok": true})
+}
+
 // wakeTimeout 手动唤醒接口等待发包完成的上限。
 // wol.Wake 是同步的：它逐网卡解析广播地址并写 UDP，其中 net.ResolveUDPAddr 在广播地址
 // 被填成域名时会走 DNS 解析，可能长时间不返回。超时只是把控制权还给请求方，
@@ -148,6 +158,10 @@ func (s *Server) handleWakeDevice(c *gin.Context) {
 	// 记一次唤醒（只在内存里，重启归零，见 internal/runstats）。
 	// 与定时调度那条路走同一个方法，免得将来只改了一边。
 	s.deps.Stats.Woke(id, nowUnix(), result)
+	if err == nil {
+		// 开始盯它上线（见 wol.presence）：列表上随后显示「唤醒中」→「已上线（用时 N 秒）」。
+		s.deps.WOL.NoteWake(id)
+	}
 	if err != nil {
 		respondError(c, http.StatusInternalServerError, result)
 		return
@@ -588,6 +602,14 @@ func (s *Server) handleToggleWebServiceChild(c *gin.Context) {
 			break
 		}
 	}
+	// 与父项开关（handleToggleWebService）同一形状（审计 L-01）：
+	//   - 回滚到切换**之前**的值 was，而不是 !req.Enabled。重复提交"启用"且校验不过时，
+	//     !req.Enabled 会把一个本来开着的子项写成关闭并落盘，而 400 又跳过了 afterChange，
+	//     磁盘（关）与运行中的监听（开）从此分叉；
+	//   - 只在启用时校验。关掉一个子项只会减少约束，必须永远走得通——否则同父项下
+	//     任一兄弟子项或证书失效时，连这个出问题的子项都关不掉；
+	//   - 找不到父项或子项时回 404，而不是 200 加一条名字为空的审计日志。
+	var found bool
 	if err := s.deps.Config.Update(func(c *config.Config) {
 		for i := range c.WebServices {
 			if c.WebServices[i].ID != pid {
@@ -597,16 +619,25 @@ func (s *Server) handleToggleWebServiceChild(c *gin.Context) {
 				if c.WebServices[i].Children[j].ID != cid {
 					continue
 				}
+				found = true
+				was := c.WebServices[i].Children[j].Enabled
 				c.WebServices[i].Children[j].Enabled = req.Enabled
-				if err := validateWebService(c, c.WebServices[i], s.deps.DataDir); err != nil {
-					c.WebServices[i].Children[j].Enabled = !req.Enabled // 回滚
-					validErr = err
+				if req.Enabled {
+					if err := validateWebService(c, c.WebServices[i], s.deps.DataDir); err != nil {
+						c.WebServices[i].Children[j].Enabled = was // 回滚：落盘的状态始终合法
+						validErr = err
+					}
 				}
 				return
 			}
+			return
 		}
 	}); err != nil {
 		respondError(c, http.StatusInternalServerError, "保存失败")
+		return
+	}
+	if !found {
+		respondError(c, http.StatusNotFound, "Web 服务子项不存在")
 		return
 	}
 	if validErr != nil {

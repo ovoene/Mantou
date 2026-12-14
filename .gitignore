@@ -45,6 +45,7 @@ data/
 # 前导 / 限定根目录，避免误伤 cmd/mantou 源码目录
 /mantou
 *.exe
+*.syso
 *.test
 *.out
 go.sum.bak
@@ -64,6 +65,8 @@ commit-message.txt
 !README.md
 # README.md 顶部链到这份英文版，一并保留，否则那是个死链。
 !README.en.md
+# 漏洞报告渠道说明：GitHub 在仓库的 Security 页与提交 Issue 时会引用它。
+!SECURITY.md
 # 显式重复一次 docs/ 下的 md，便于核对（规则上被上面的 *.md 覆盖）。
 docs/*.md
 # docs/ 整个不上传：里面只有留在本地的报告文档，和两张没有任何文件引用的截图。
@@ -98,6 +101,12 @@ web/*.timestamp-*.mjs
 # 编码助手的本地配置（launch.json / settings.local.json）
 .claude/
 .workbuddy-ai/
+# 本地 Windows 打包发布图形工具：源码与编译产物都只留在本机，不随 release.sh 上传。
+# release.sh 提交前还会按索引再拦一次（tools/ 与 *.exe），这两条删了也推不上去。
+/tools/
+/Mantou打包发布.exe
+# Windows 上覆盖正在运行的 exe 时，go build 会把旧文件改名成 *.exe~ 留在原处
+*.exe~
 
 # ---- 编辑器 / 系统 ----
 .idea/

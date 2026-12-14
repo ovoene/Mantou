@@ -295,10 +295,57 @@ func RemoteHost(remoteAddr string) string {
 	return remoteAddr
 }
 
-// LimitKey 取限流分桶键：优先用解析后的客户端 IP，无法解析时回退为去端口的对端地址。
+// BucketIP 把来源地址归到限流 / 封禁的分桶：IPv4（含 IPv4 映射写法）整址，IPv6 取所在的 /64。
+//
+// 一个 IPv6 用户通常拿到的就是一整个 /64，按单个地址计数等于给了他 2^64 个互不相干的身份：
+// 封禁、限流、扫描计数都可以靠换后缀整条绕过，还能用不同后缀各打一枪把封禁表钉满（审计 R-02）。
+// 与面板登录限流（server.limitIP）同一口径。
+func BucketIP(ip net.IP) net.IP {
+	if ip == nil {
+		return nil
+	}
+	if v4 := ip.To4(); v4 != nil {
+		return v4
+	}
+	return ip.Mask(net.CIDRMask(64, 128))
+}
+
+// BanKey 封禁表的键：BucketIP 之后的 16 字节形式。
+func BanKey(ip net.IP) [16]byte { return Key(BucketIP(ip)) }
+
+// BucketString 分桶的文字形式：IPv4 是地址本身，IPv6 是 "前缀::/64"。
+// 用作限流表的键，也用作封禁列表上展示的来源——展示的就是实际被封的那一段。
+func BucketString(ip net.IP) string {
+	b := BucketIP(ip)
+	if b == nil {
+		return ""
+	}
+	if len(b) == net.IPv4len {
+		return b.String()
+	}
+	return b.String() + "/64"
+}
+
+// ParseBanTarget 解析"解除封禁"请求里的来源：接受单个地址，也接受 BucketString 给出的 "前缀::/64"。
+// 解析不出返回 nil。
+func ParseBanTarget(raw string) net.IP {
+	raw = strings.TrimSpace(raw)
+	if ip := net.ParseIP(raw); ip != nil {
+		return ip
+	}
+	if p, ok := strings.CutSuffix(raw, "/64"); ok {
+		if ip := net.ParseIP(p); ip != nil && ip.To4() == nil {
+			return ip
+		}
+	}
+	return nil
+}
+
+// LimitKey 取限流分桶键：优先用解析后的客户端 IP（按 BucketString 分桶，IPv6 取 /64），
+// 无法解析时回退为去端口的对端地址。
 func LimitKey(r *http.Request) string {
 	if ip := ClientIP(r); ip != nil {
-		return ip.String()
+		return BucketString(ip)
 	}
 	return RemoteHost(r.RemoteAddr)
 }

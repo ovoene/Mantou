@@ -186,17 +186,29 @@ func basicAuthKey(gotUser, gotPass, stored string) string {
 }
 
 // matchBasicCredential 做一次真正的凭证比对。
-// 账号用常量时间比较；口令优先按 bcrypt 哈希校验，仅当配置里存的仍是历史明文
+// 口令优先按 bcrypt 哈希校验，仅当配置里存的仍是历史明文
 // （启动时的一次性迁移还没跑到，例如直接手改了配置文件）时才退回明文比较——
 // 这一步存在的唯一目的是保证从旧版本升级时站点不会因为"哈希还没生成"而被整站锁死。
+//
+// 账号对不对都要把口令校验完整做一遍，两个结果最后才合并。早先账号不对就直接返回，
+// 而账号对时要多算一次 bcrypt（几十毫秒）——这个耗时差足以让人逐个试出账号名，
+// 口令保护于是退化成只剩口令一半。账号与口令都先取 SHA-256 再常量时间比较：
+// ConstantTimeCompare 遇到长度不同会立刻返回，直接比原文会顺带泄露正确值的长度。
 func matchBasicCredential(user, stored string, hashed bool, gotUser, gotPass string) bool {
-	if subtle.ConstantTimeCompare([]byte(gotUser), []byte(user)) != 1 {
-		return false
-	}
+	userOK := digestEqual(gotUser, user)
+	var passOK bool
 	if hashed {
-		return auth.VerifyPassword(stored, gotPass)
+		passOK = auth.VerifyPassword(stored, gotPass)
+	} else {
+		passOK = digestEqual(gotPass, stored)
 	}
-	return subtle.ConstantTimeCompare([]byte(gotPass), []byte(stored)) == 1
+	return userOK && passOK
+}
+
+// digestEqual 比较两段文本是否相同，耗时与两者的长度和内容都无关。
+func digestEqual(a, b string) bool {
+	da, db := sha256.Sum256([]byte(a)), sha256.Sum256([]byte(b))
+	return subtle.ConstantTimeCompare(da[:], db[:]) == 1
 }
 
 // basicAuthScope 这个子项在共享桶表里的作用域（见 ipx.IPLimiter 与 basicAuthComputeRPS）。

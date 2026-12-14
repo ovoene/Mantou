@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref, onActivated } from 'vue'
+import { computed, ref, onActivated, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { ElMessage } from 'element-plus'
 import { Plus } from '@element-plus/icons-vue'
@@ -31,6 +31,22 @@ interface Schedule {
   count: number
   intervalSec: number
 }
+// 在线状态，后端在线检测得来（见 wol.Presence），只读、只在内存里。
+interface Presence {
+  state: '' | 'unknown' | 'online' | 'offline' | 'waking'
+  ip?: string
+  source?: '' | 'host' | 'arp'
+  method?: string
+  rttMs?: number
+  checkedAt?: number
+  lastSeenAt?: number
+  err?: string
+  wakeAt?: number
+  wakeOutcome?: '' | 'online' | 'timeout' | 'already'
+  wakeTookSec?: number
+  waitingSec?: number
+  wakeAgoSec?: number
+}
 interface Device {
   id?: string
   enabled?: boolean
@@ -41,6 +57,8 @@ interface Device {
   // 指定从哪张网卡发出（网卡名）。留空 = 自动：只用内网物理网卡，
   // 虚拟网卡与公网网卡会被后端排除（见 wol.selectTargets）。
   interface: string
+  // 在线检测用的设备地址（内网 IP 或主机名）。留空 = 按 MAC 从 ARP 表查找（Linux / Windows）。
+  host: string
   note: string
   schedule: Schedule
   // 统计，后端只在列表里返回，只读。这几个数只在服务端内存里，重启归零，
@@ -48,6 +66,7 @@ interface Device {
   lastWakeAt?: number
   lastResult?: string
   wakeCount?: number
+  presence?: Presence
 }
 function empty(): Device {
   return {
@@ -57,6 +76,7 @@ function empty(): Device {
     broadcast: '255.255.255.255',
     port: 9,
     interface: '',
+    host: '',
     note: '',
     schedule: { enabled: false, calendarEnabled: false, mode: 'fixed', startDate: '', endDate: '', time: '08:00', start: '08:00', end: '18:00', count: 1, intervalSec: 5 },
   }
@@ -176,6 +196,7 @@ function openEditDevice(row: Device) {
   r.openEdit(row)
   const d = r.editing.value as Device
   if (typeof d.interface !== 'string') d.interface = ''
+  if (typeof d.host !== 'string') d.host = ''
   // 手改 config.json 或极旧的备份里可能整段缺失 schedule，补一份默认值兜住模板取值。
   if (!d.schedule) d.schedule = empty().schedule
   const s = d.schedule
@@ -209,8 +230,15 @@ async function wake(row: Device) {
   try {
     const res = await actions.wake(row.id!)
     loading.close()
-    ElMessage.success(res.result || t('msg.wakeSent'))
     await r.load({ silent: true })
+    // 有可探测的地址时，后端会盯着它上线；结果由下面的 watch 在状态翻转时提示。
+    const now = r.list.value.find((d) => d.id === row.id)
+    if (now?.presence?.state === 'waking') {
+      waitingIds.add(row.id!)
+      ElMessage.info(t('wol.wakeSentWaiting'))
+    } else {
+      ElMessage.success(res.result || t('msg.wakeSent'))
+    }
   } catch (e: any) {
     loading.close()
     await r.load({ silent: true })
@@ -218,11 +246,76 @@ async function wake(row: Device) {
   }
 }
 
+// ---- 在线状态 ----
+
+// 本页手动唤醒、正在等结果的设备。只对这些设备在状态翻转时弹提示：
+// 定时唤醒在后台天天发生，每次都弹会很吵；列表上的状态文字已经足够。
+const waitingIds = new Set<string>()
+watch(
+  () => r.list.value.map((d) => [d.id, d.presence?.state, d.presence?.wakeOutcome] as const),
+  () => {
+    for (const d of r.list.value) {
+      if (!d.id || !waitingIds.has(d.id)) continue
+      const p = d.presence
+      if (!p || p.state === 'waking') continue
+      waitingIds.delete(d.id)
+      const name = d.name || t('common.unnamed')
+      if (p.wakeOutcome === 'online') ElMessage.success(t('wol.wakeOnlineToast', { name, n: p.wakeTookSec || 0 }))
+      else if (p.wakeOutcome === 'timeout') ElMessage.warning(t('wol.wakeTimeoutToast', { name }))
+    }
+  },
+)
+
+function stateLabel(p?: Presence): string {
+  switch (p?.state) {
+    case 'online':
+      return t('wol.stOnline')
+    case 'offline':
+      return t('wol.stOffline')
+    case 'waking':
+      return t('wol.stWaking')
+    case 'unknown':
+      return t('wol.stUnknown')
+    default:
+      return t('wol.stNone')
+  }
+}
+
+// 状态下方那一行：唤醒中显示已等多久，唤醒结束后 10 分钟内显示结局，其余时候显示地址。
+const outcomeWindowSec = 600
+function stateSub(p?: Presence): string {
+  if (!p) return ''
+  if (p.state === 'waking') return t('wol.waitingSec', { n: p.waitingSec || 0 })
+  if (p.wakeAt && (p.wakeAgoSec ?? 0) <= outcomeWindowSec) {
+    if (p.wakeOutcome === 'online') return t('wol.wokeTook', { n: p.wakeTookSec || 0 })
+    if (p.wakeOutcome === 'timeout') return t('wol.wakeTimeout')
+    if (p.wakeOutcome === 'already') return t('wol.wakeAlready')
+  }
+  if (p.state === 'online' && p.ip) return p.rttMs ? `${p.ip} · ${p.rttMs} ms` : p.ip
+  if (p.state === 'unknown' && p.err) return p.err
+  return p.ip || ''
+}
+
+function stateTitle(p?: Presence): string {
+  if (!p || !p.state) return t('wol.stNoneHint')
+  const lines: string[] = []
+  if (p.ip) {
+    const source = p.source === 'arp' ? t('wol.viaArp') : t('wol.viaHost')
+    lines.push(t('wol.presenceDetail', { ip: p.ip, source }) + (p.method ? ` · ${p.method}` : ''))
+  }
+  if (p.err) lines.push(p.err)
+  if (p.lastSeenAt) lines.push(`${t('wol.lastSeen')}: ${fmtTime(p.lastSeenAt)}`)
+  if (p.checkedAt) lines.push(fmtTime(p.checkedAt))
+  return lines.join('\n')
+}
+
 // 在线状态由后端探活得来，3 秒一轮。停 / 恢复的三条规则（切页停、标签页不可见停、
 // 重新可见补一次）都在 usePolling 里，这里只表达"这一页需要轮询"。
 const poll = usePolling(() => r.load({ silent: true }), 3000)
 
 onActivated(() => {
+  // 先让后端马上探一轮：常规周期是 30 秒，刚打开页面时不该先看半分钟前的结论。
+  actions.wolProbe().catch(() => {})
   void r.load()
   poll.start()
 })
@@ -244,10 +337,32 @@ onActivated(() => {
           <el-switch v-model="row.enabled" @change="r.toggle(row, t('common.saveFailed'))" />
         </template>
       </el-table-column>
-      <el-table-column :label="t('wol.devName')" min-width="110">
-        <template #default="{ row }"><strong>{{ row.name || t('common.unnamed') }}</strong></template>
+      <!-- MAC 并进设备名称这一格的第二行：加了「在线状态」一列之后，再单独占一列会把
+           列宽之和顶出常见的笔记本屏宽，最右边的「编辑 / 删除」就得横向滚动才看得到。 -->
+      <el-table-column :label="t('wol.devName')" min-width="150">
+        <template #default="{ row }">
+          <div class="mt-cell-2row">
+            <strong>{{ row.name || t('common.unnamed') }}</strong>
+            <div class="mt-subtle tiny mono">{{ row.mac }}</div>
+          </div>
+        </template>
       </el-table-column>
-      <el-table-column prop="mac" :label="t('wol.mac')" min-width="130" />
+      <el-table-column :label="t('wol.presence')" min-width="130">
+        <template #default="{ row }">
+          <div class="mt-cell-2row" :title="stateTitle(row.presence)">
+            <div class="pres" :class="'pres-' + (row.presence?.state || 'none')">
+              <span class="pres-dot" />{{ stateLabel(row.presence) }}
+            </div>
+            <div
+              v-if="stateSub(row.presence)"
+              class="mt-subtle tiny"
+              :class="{ 'sch-warn': row.presence?.wakeOutcome === 'timeout' && row.presence?.state !== 'waking' }"
+            >
+              {{ stateSub(row.presence) }}
+            </div>
+          </div>
+        </template>
+      </el-table-column>
       <el-table-column :label="t('wol.schedule')" min-width="110">
         <template #default="{ row }"><span class="mt-subtle">{{ scheduleText(row) }}</span></template>
       </el-table-column>
@@ -293,6 +408,10 @@ onActivated(() => {
         <el-form-item :label="t('wol.mac')">
           <el-input v-model="(r.editing.value as Device).mac" placeholder="AA:BB:CC:DD:EE:FF" />
           <span class="field-hint">{{ t('wol.macHint') }}</span>
+        </el-form-item>
+        <el-form-item :label="t('wol.host')">
+          <el-input v-model="(r.editing.value as Device).host" :placeholder="t('wol.hostPlaceholder')" clearable />
+          <span class="field-hint">{{ t('wol.hostHint') }}</span>
         </el-form-item>
         <el-form-item :label="t('wol.broadcast')">
           <el-input
@@ -439,6 +558,10 @@ onActivated(() => {
   font-size: 12px;
   line-height: 1.5;
 }
+.mono {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  letter-spacing: 0.02em;
+}
 .grid2 {
   display: grid;
   grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
@@ -469,6 +592,57 @@ onActivated(() => {
 }
 .crowd-hint {
   margin-bottom: 12px;
+}
+
+/* 在线状态：圆点 + 文字。颜色只用主题变量，深浅两套主题都跟着走。 */
+.pres {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-weight: 500;
+}
+.pres-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--el-text-color-placeholder);
+  flex: none;
+}
+.pres-online .pres-dot {
+  background: var(--el-color-success);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--el-color-success) 22%, transparent);
+}
+.pres-online {
+  color: var(--el-color-success);
+}
+.pres-offline .pres-dot {
+  background: var(--el-color-info);
+}
+.pres-waking {
+  color: var(--el-color-primary);
+}
+.pres-waking .pres-dot {
+  background: var(--el-color-primary);
+  animation: pres-pulse 1.2s ease-in-out infinite;
+}
+.pres-none,
+.pres-unknown {
+  color: var(--el-text-color-secondary);
+  font-weight: 400;
+}
+@keyframes pres-pulse {
+  0%,
+  100% {
+    box-shadow: 0 0 0 0 color-mix(in srgb, var(--el-color-primary) 45%, transparent);
+  }
+  50% {
+    box-shadow: 0 0 0 5px color-mix(in srgb, var(--el-color-primary) 0%, transparent);
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .pres-waking .pres-dot {
+    animation: none;
+  }
 }
 
 /* 窄屏：每栏不足 240 像素时，MAC 与网卡那两个框装不下一整串，改成一栏。 */

@@ -27,6 +27,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"time"
 )
 
 // maxInterceptBody 改写时最多接管多少字节的原响应体。
@@ -35,6 +36,13 @@ import (
 // 超过这个数的响应体几乎一定带着调用方要用的内容，原样放行。
 // 这道闸同时是内存护栏：扣着响应体等于把它整段留在内存里。
 const maxInterceptBody = 8 << 10
+
+// peekWait 响应体长度未知时，最多等多久来判断它是不是"短"。
+//
+// 朴素错误响应是一次性写完的，几毫秒内就整段到齐；等满这么久还没读完 8 KB，
+// 说明上游在流式输出，那正是要原样放行的东西。等待期间访客还没收到响应头，
+// 所以这个数宁小勿大。
+var peekWait = time.Second
 
 // whereMaxLen 回显到页面上的「你访问的是」最多留多少字节。
 // 主机名与路径都由对方决定，几 KB 的路径会把卡片撑成一屏乱码。
@@ -314,6 +322,14 @@ func RewriteUpstream(resp *http.Response) error {
 	if resp.ContentLength > maxInterceptBody {
 		return nil
 	}
+	// 长度未知（分块传输、或上游干脆不写 Content-Length）时，上面那道闸是空的：
+	// -1 永远不大于上限，于是一段几 MB 的流式纯文本也会被整段换成卡片（审计 L-03）。
+	// 先读至多 maxInterceptBody+1 字节看看，超过了就把读出的部分拼回去原样放行。
+	if resp.ContentLength < 0 && resp.Body != nil && resp.Body != http.NoBody {
+		if !peekShortBody(resp) {
+			return nil
+		}
+	}
 	html := Render(PageFor(resp.StatusCode, ""))
 	if resp.Body != nil {
 		// 不读就关：错误响应的连接不值得为了复用而把它读空。
@@ -324,6 +340,70 @@ func RewriteUpstream(resp *http.Response) error {
 	resp.Header.Set("Content-Type", "text/html; charset=utf-8")
 	resp.Header.Set("Content-Length", strconv.Itoa(len(html)))
 	resp.Header.Set("X-Content-Type-Options", "nosniff")
+	// 上游自己的 CSP 原样保留（那是站点作者的意思），这里只追加错误页自己那条，
+	// 两条都要满足——只会更严，不会因为换了一页卡片就放宽上游的策略。
+	resp.Header.Add("Content-Security-Policy", pageCSP)
 	resp.Header.Del("Accept-Ranges")
 	return nil
 }
+
+// peekShortBody 判断长度未知的响应体是否不超过 maxInterceptBody：是则返回 true（调用方随后丢弃它），
+// 否则把已经读出的部分与余下的拼回 resp.Body、返回 false，原样放行。
+//
+// 读在单独的协程里、最多等 peekWait：一个只发了响应头、正文迟迟不来的上游不该把访客的
+// 响应头也一起扣住。超时后同样原样放行——那一路的第一次 Read 会先等这个协程读完，
+// 所以任何时刻都只有一方在读上游的响应体。
+func peekShortBody(resp *http.Response) bool {
+	body := resp.Body
+	done := make(chan peeked, 1)
+	go func() {
+		head, err := io.ReadAll(io.LimitReader(body, maxInterceptBody+1))
+		done <- peeked{head: head, err: err}
+	}()
+	timer := time.NewTimer(peekWait)
+	defer timer.Stop()
+	select {
+	case p := <-done:
+		if p.err == nil && len(p.head) <= maxInterceptBody {
+			return true
+		}
+		resp.Body = &prefixedBody{ready: done, rest: body, p: &p}
+		return false
+	case <-timer.C:
+		resp.Body = &prefixedBody{ready: done, rest: body}
+		return false
+	}
+}
+
+// peeked 是预读协程的结果。
+type peeked struct {
+	head []byte
+	err  error
+}
+
+// prefixedBody 先吐出预读出的那段，再接着读上游余下的部分；预读的错误原样交给调用方。
+type prefixedBody struct {
+	ready <-chan peeked
+	rest  io.ReadCloser
+	p     *peeked
+	off   int
+}
+
+func (b *prefixedBody) Read(buf []byte) (int, error) {
+	if b.p == nil {
+		p := <-b.ready
+		b.p = &p
+	}
+	if b.off < len(b.p.head) {
+		n := copy(buf, b.p.head[b.off:])
+		b.off += n
+		return n, nil
+	}
+	if b.p.err != nil {
+		return 0, b.p.err
+	}
+	return b.rest.Read(buf)
+}
+
+// Close 关掉上游的响应体；预读协程若还卡在读上，也随之返回。
+func (b *prefixedBody) Close() error { return b.rest.Close() }
